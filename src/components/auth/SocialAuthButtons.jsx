@@ -3,7 +3,9 @@
 import { Chrome, Facebook, Linkedin } from "lucide-react";
 
 const RAW_API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8081";
+  process.env.NEXT_PUBLIC_API_URL ||
+  process.env.NEXT_PUBLIC_API_BASE_URL ||
+  "https://api.growonlinestudio.in";
 const BACKEND_ORIGIN = RAW_API_BASE.replace(/\/api\/v1\/?$/, "").replace(
   /\/+$/,
   "",
