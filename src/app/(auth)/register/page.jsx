@@ -1,56 +1,172 @@
 "use client";
+
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { ArrowRight, Sparkles } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
-import { errorMessage } from "@/lib/api";
-import Field from "@/components/ui/Field";
-
-// Client checks are for convenience only. The backend validation is authoritative.
-function validate(f) {
-  const e = {};
-  if (f.fullName.trim().length < 2) e.fullName = "Enter your full name.";
-  if (!/^\S+@\S+\.\S+$/.test(f.email)) e.email = "Enter a valid email address.";
-  if (f.password.length < 8) e.password = "Use at least 8 characters.";
-  if (f.confirm !== f.password) e.confirm = "Passwords do not match.";
-  return e;
-}
+import SocialAuthButtons from "@/components/auth/SocialAuthButtons";
 
 export default function RegisterPage() {
   const { register } = useAuth();
   const router = useRouter();
-  const [form, setForm] = useState({ fullName: "", email: "", password: "", confirm: "" });
-  const [errors, setErrors] = useState({});
-  const [formError, setFormError] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [loading, setLoading] = useState(false);
 
-  async function onSubmit(e) {
+  async function handleSubmit(e) {
     e.preventDefault();
-    const v = validate(form);
-    setErrors(v); setFormError(null);
-    if (Object.keys(v).length) return;
-    setBusy(true);
-    try { await register({ fullName: form.fullName.trim(), email: form.email, password: form.password }); router.replace("/dashboard"); }
-    catch (err) { setFormError(errorMessage(err)); }
-    finally { setBusy(false); }
+    setError("");
+    setNotice("");
+    setLoading(true);
+    try {
+      await register({ fullName: name, email, password });
+    } catch (err) {
+      setError(
+        err?.response?.data?.message ||
+          err?.response?.data?.detail ||
+          "Could not create account.",
+      );
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
-    <form onSubmit={onSubmit} className="space-y-5" noValidate>
-      <h1 className="text-2xl font-medium">Create your account</h1>
-      {formError && <div role="alert" className="ds-well p-3 text-sm" style={{ color: "var(--c-err)" }}>{formError}</div>}
-      <Field id="fullName" label="Full name" autoComplete="name" value={form.fullName} onChange={set("fullName")} error={errors.fullName} />
-      <Field id="email" label="Email" type="email" autoComplete="email" value={form.email} onChange={set("email")} error={errors.email} />
-      <Field id="password" label="Password" type="password" autoComplete="new-password" value={form.password} onChange={set("password")}
-             error={errors.password} hint="At least 8 characters." />
-      <Field id="confirm" label="Confirm password" type="password" autoComplete="new-password" value={form.confirm} onChange={set("confirm")} error={errors.confirm} />
-      <button className="ds-btn ds-btn-primary w-full" disabled={busy}>
-        {busy ? <span className="loading loading-spinner loading-sm" /> : "Create account"}
-      </button>
-      <p className="text-sm text-center" style={{ color: "var(--muted)" }}>
-        Already registered? <Link href="/login" className="underline" style={{ color: "var(--accent)" }}>Log in</Link>
+    <div className="ds-panel w-full p-6 sm:p-8 space-y-6">
+      <div className="space-y-2 text-center">
+        <div className="inline-flex h-11 w-11 items-center justify-center rounded-2xl mx-auto ds-well">
+          <Sparkles
+            className="h-5 w-5"
+            style={{ color: "var(--accent-text)" }}
+          />
+        </div>
+        <h1 className="text-3xl">Create your GO Studio account</h1>
+        <p className="text-sm" style={{ color: "var(--muted)" }}>
+          Set up brand memory, weekly autopilot, and multi-channel publishing in
+          minutes.
+        </p>
+      </div>
+
+      <SocialAuthButtons mode="register" onNotice={setNotice} />
+
+      <div className="relative flex items-center py-0.5">
+        <div
+          className="flex-grow border-t"
+          style={{ borderColor: "var(--border)" }}
+        />
+        <span
+          className="px-3 text-xs whitespace-nowrap"
+          style={{ color: "var(--muted)" }}
+        >
+          or register with email
+        </span>
+        <div
+          className="flex-grow border-t"
+          style={{ borderColor: "var(--border)" }}
+        />
+      </div>
+
+      {notice && (
+        <div
+          className="ds-well p-3 text-xs leading-relaxed"
+          style={{
+            color: "var(--c-info)",
+            borderColor: "color-mix(in srgb, var(--c-info) 35%, transparent)",
+          }}
+        >
+          {notice}
+        </div>
+      )}
+
+      {error && (
+        <div
+          className="ds-well p-3 text-xs leading-relaxed"
+          style={{
+            color: "var(--c-err)",
+            borderColor: "color-mix(in srgb, var(--c-err) 35%, transparent)",
+          }}
+        >
+          {error}
+        </div>
+      )}
+
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="space-y-1.5">
+          <label
+            className="block text-xs font-medium"
+            style={{ color: "var(--muted)" }}
+          >
+            Full name
+          </label>
+          <input
+            type="text"
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Rahul Kalita"
+            className="ds-input"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <label
+            className="block text-xs font-medium"
+            style={{ color: "var(--muted)" }}
+          >
+            Email address
+          </label>
+          <input
+            type="email"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="you@growonlinestudio.in"
+            className="ds-input"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <label
+            className="block text-xs font-medium"
+            style={{ color: "var(--muted)" }}
+          >
+            Password
+          </label>
+          <input
+            type="password"
+            required
+            minLength={6}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="At least 6 characters"
+            className="ds-input"
+          />
+        </div>
+
+        <button
+          type="submit"
+          disabled={loading}
+          className="ds-btn ds-btn-primary w-full py-2.5"
+        >
+          {loading ? "Creating account..." : "Create account"}{" "}
+          <ArrowRight className="h-4 w-4" />
+        </button>
+      </form>
+
+      <p className="text-center text-xs" style={{ color: "var(--muted)" }}>
+        Already have an account?{" "}
+        <Link
+          href="/login"
+          className="font-medium underline"
+          style={{ color: "var(--accent-text)" }}
+        >
+          Sign in
+        </Link>
       </p>
-    </form>
+    </div>
   );
 }

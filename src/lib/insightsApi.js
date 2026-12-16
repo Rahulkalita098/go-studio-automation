@@ -1,5 +1,4 @@
 // Workspace-scoped Analytics, Notifications, Team Members & Subscription API.
-// Mirrors the planned Spring Boot REST contract so flipping USE_MOCK is mechanical.
 import { http, USE_MOCK, delay } from "./api";
 import { getPosts } from "./contentApi";
 
@@ -81,73 +80,67 @@ const mockSubscriptions = {
     billingCycle: "MONTHLY",
     priceInr: 2499,
     renewsAt: new Date(Date.now() + 86400000 * 21).toISOString(),
+    allowedPlatforms: ["FACEBOOK", "INSTAGRAM", "LINKEDIN", "X", "YOUTUBE"],
+    maxRemakesPerPost: 2,
     usage: {
-      workspaces: { used: 3, limit: 10 },
+      posts: { used: 6, limit: 60 },
+      aiImages: { used: 4, limit: 60 },
+      aiVideos: { used: 1, limit: 15 },
       socialAccounts: { used: 2, limit: 15 },
-      aiGenerationsMonth: { used: 18, limit: 150 },
       teamMembers: { used: 3, limit: 10 },
     },
+    plans: [],
   },
 };
 
-// GET /workspaces/{wid}/analytics
+// GET /workspaces/{wid}/analytics/summary (with safe fallback)
 export async function getWorkspaceAnalytics(wid) {
-  if (!USE_MOCK) return (await http.get(`/workspaces/${wid}/analytics`)).data;
+  if (!USE_MOCK) {
+    try {
+      const { data } = await http.get(`/workspaces/${wid}/analytics/summary`);
+      return data;
+    } catch (err) {
+      if (err?.response?.status === 404) {
+        return {
+          source: "empty",
+          totals: {
+            posts: 0,
+            published: 0,
+            scheduled: 0,
+            failed: 0,
+            pendingApproval: 0,
+          },
+          byStatus: {
+            DRAFT: 0,
+            PENDING_APPROVAL: 0,
+            APPROVED: 0,
+            SCHEDULED: 0,
+            PUBLISHED: 0,
+            FAILED: 0,
+          },
+          byPlatform: {},
+          upcoming: [],
+        };
+      }
+      throw err;
+    }
+  }
   await delay(300);
   const posts = await getPosts(wid);
   const byStatus = {
-    total: posts.length,
-    published: posts.filter((p) => p.status === "PUBLISHED").length,
-    scheduled: posts.filter((p) => p.status === "SCHEDULED").length,
-    pendingApproval: posts.filter((p) => p.status === "PENDING_APPROVAL")
-      .length,
-    drafts: posts.filter((p) => p.status === "DRAFT").length,
-    failed: posts.filter((p) => p.status === "FAILED").length,
+    DRAFT: 0,
+    PENDING_APPROVAL: 0,
+    APPROVED: 0,
+    SCHEDULED: 0,
+    PUBLISHED: 0,
+    FAILED: 0,
   };
-
+  for (const p of posts) byStatus[p.status] = (byStatus[p.status] || 0) + 1;
   return {
-    dataSource: "DEMO_SIMULATED", // Explicitly distinguishes demo telemetry from live platform OAuth insights
-    kpis: {
-      ...byStatus,
-      totalReach: wid === 1 ? 18420 : 4120,
-      engagementRate: wid === 1 ? 4.8 : 3.2,
-      clicks: wid === 1 ? 642 : 129,
-    },
-    platformBreakdown: [
-      {
-        platform: "INSTAGRAM",
-        posts: 18,
-        impressions: 10400,
-        engagements: 540,
-        connected: true,
-      },
-      {
-        platform: "FACEBOOK",
-        posts: 14,
-        impressions: 5120,
-        engagements: 210,
-        connected: true,
-      },
-      {
-        platform: "LINKEDIN",
-        posts: 10,
-        impressions: 2900,
-        engagements: 134,
-        connected: false,
-      },
-    ],
-    monthlyActivity: [
-      { month: "Jul", published: 8, scheduled: 2 },
-      { month: "Aug", published: 12, scheduled: 3 },
-      { month: "Sep", published: 15, scheduled: 4 },
-      { month: "Oct", published: 19, scheduled: 5 },
-      { month: "Nov", published: 22, scheduled: 8 },
-      {
-        month: "Dec",
-        published: byStatus.published,
-        scheduled: byStatus.scheduled,
-      },
-    ],
+    source: "mock",
+    totals: { posts: posts.length, ...byStatus },
+    byStatus,
+    upcoming: [],
   };
 }
 
@@ -233,10 +226,88 @@ export async function updateMemberRole(wid, memberId, role) {
   return { ...member };
 }
 
-// GET /workspaces/{wid}/subscription
+// Reads live workspace plan & quota usage from /workspaces/{wid}/quota & /quota/plans
 export async function getWorkspaceSubscription(wid) {
-  if (!USE_MOCK)
-    return (await http.get(`/workspaces/${wid}/subscription`)).data;
+  if (!USE_MOCK) {
+    const [quotaRes, plansRes, connsRes, membersRes] = await Promise.allSettled([
+      http.get(`/workspaces/${wid}/quota`),
+      http.get(`/workspaces/${wid}/quota/plans`),
+      http.get(`/workspaces/${wid}/social/connections`),
+      http.get(`/workspaces/${wid}/members`),
+    ]);
+
+    const q = quotaRes.status === "fulfilled" ? quotaRes.value.data || {} : {};
+    const plansRaw =
+      plansRes.status === "fulfilled" && Array.isArray(plansRes.value.data)
+        ? plansRes.value.data
+        : [];
+    const connsCount =
+      connsRes.status === "fulfilled" && Array.isArray(connsRes.value.data)
+        ? connsRes.value.data.length
+        : 0;
+    const membersCount =
+      membersRes.status === "fulfilled" && Array.isArray(membersRes.value.data)
+        ? membersRes.value.data.length
+        : 1;
+
+    const planCode = (q.planTier || q.planCode || "FREE").toUpperCase();
+    const matchedPlan = plansRaw.find(
+      (pl) => (pl.code || pl.planTier || "").toUpperCase() === planCode,
+    );
+
+    const postsLimit =
+      q.monthlyPostLimit ??
+      q.maxPostsPerMonth ??
+      matchedPlan?.monthlyPostLimit ??
+      matchedPlan?.maxPostsPerMonth ??
+      30;
+    const imagesLimit =
+      q.monthlyImageLimit ??
+      q.maxImagesPerMonth ??
+      matchedPlan?.monthlyImageLimit ??
+      matchedPlan?.maxImagesPerMonth ??
+      30;
+    const videosLimit =
+      q.monthlyVideoLimit ??
+      q.maxVideosPerMonth ??
+      matchedPlan?.monthlyVideoLimit ??
+      matchedPlan?.maxVideosPerMonth ??
+      5;
+
+    return {
+      planCode,
+      planName: matchedPlan?.name || q.planName || planCode,
+      status: "ACTIVE",
+      billingCycle: "MONTHLY",
+      priceInr: matchedPlan?.priceInr ?? matchedPlan?.monthlyPriceInr ?? 0,
+      renewsAt: q.periodEnd || q.renewsAt || null,
+      allowedPlatforms:
+        q.allowedPlatforms || matchedPlan?.allowedPlatforms || [],
+      maxRemakesPerPost:
+        q.maxRemakesPerPost ?? matchedPlan?.maxRemakesPerPost ?? 2,
+      usage: {
+        posts: { used: q.postsUsed ?? 0, limit: postsLimit },
+        aiImages: { used: q.imagesUsed ?? 0, limit: imagesLimit },
+        aiVideos: { used: q.videosUsed ?? 0, limit: videosLimit },
+        socialAccounts: {
+          used: connsCount,
+          limit:
+            q.maxSocialAccounts ??
+            matchedPlan?.maxSocialAccounts ??
+            Math.max(connsCount, 6),
+        },
+        teamMembers: {
+          used: membersCount,
+          limit:
+            q.maxTeamMembers ??
+            matchedPlan?.maxTeamMembers ??
+            Math.max(membersCount, 5),
+        },
+      },
+      plans: plansRaw,
+    };
+  }
+
   await delay(200);
   return structuredClone(
     mockSubscriptions[wid] || {
@@ -246,12 +317,16 @@ export async function getWorkspaceSubscription(wid) {
       billingCycle: "MONTHLY",
       priceInr: 0,
       renewsAt: null,
+      allowedPlatforms: ["FACEBOOK", "INSTAGRAM"],
+      maxRemakesPerPost: 2,
       usage: {
-        workspaces: { used: 1, limit: 2 },
+        posts: { used: 4, limit: 25 },
+        aiImages: { used: 3, limit: 25 },
+        aiVideos: { used: 0, limit: 5 },
         socialAccounts: { used: 1, limit: 3 },
-        aiGenerationsMonth: { used: 4, limit: 25 },
         teamMembers: { used: 1, limit: 2 },
       },
+      plans: [],
     },
   );
 }

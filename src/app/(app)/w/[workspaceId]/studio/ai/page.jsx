@@ -1,626 +1,471 @@
 "use client";
-import { useEffect, useState } from "react";
+
+import { useState, useRef, useEffect, useCallback } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import {
   Sparkles,
-  Compass,
-  MessageSquarePlus,
-  CalendarRange,
-  ArrowLeft,
+  Send,
+  Bot,
+  User,
   CheckCircle2,
-  PlusCircle,
-  History,
-  Trash2,
-  Clock,
+  Loader2,
+  ArrowUpRight,
+  CalendarDays,
+  Check,
+  Lightbulb,
 } from "lucide-react";
-import { useWorkspace } from "@/context/WorkspaceContext";
-import { canEditContent } from "@/lib/permissions";
-import { getBusinessProfile } from "@/lib/workspaceApi";
-import { createPost, PLATFORMS } from "@/lib/contentApi";
 import {
-  generateBrandStrategy,
-  generateCaptions,
-  generateMonthlyCalendar,
-  commitCalendarItemsToDrafts,
-  getAiHistory,
-} from "@/lib/aiApi";
+  sendAgentMessage,
+  generateCalendarVersions,
+  listCalendarDraftVersions,
+  selectCalendarVersion,
+} from "@/lib/automationApi";
+import { errorMessage } from "@/lib/api";
 
-const TABS = [
-  { id: "strategy", label: "Brand Strategy & Pillars", icon: Compass },
-  {
-    id: "captions",
-    label: "Captions, Hashtags & CTAs",
-    icon: MessageSquarePlus,
-  },
-  { id: "calendar", label: "Monthly Calendar Plan", icon: CalendarRange },
+const IDEA_PROMPTS = [
+  "Give me 10 fresh content calendar ideas for next month based on our brand.",
+  "Suggest a 5-part carousel series to educate our audience about our flagship offer.",
+  "Give me festival & seasonal post ideas for this month with reel hooks.",
+  "Remember this calendar rule: keep captions crisp, warm, and never use heavy sales slang.",
 ];
 
-export default function AiGeneratorPage() {
+const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+export default function AICalendarAndIdeasPage() {
   const { workspaceId } = useParams();
-  const wid = Number(workspaceId);
   const router = useRouter();
-  const { workspaces } = useWorkspace();
-  const workspace = workspaces.find((w) => w.id === wid);
-  const editable = canEditContent(workspace?.role || "VIEWER");
+  const now = new Date();
 
-  const [tab, setTab] = useState("strategy");
-  const [profile, setProfile] = useState(null);
-  const [history, setHistory] = useState([]);
-  const [busy, setBusy] = useState(false);
-  const [toast, setToast] = useState(null);
+  const [targetYear, setTargetYear] = useState(now.getFullYear());
+  const [targetMonth, setTargetMonth] = useState(now.getMonth() + 1);
+  const [campaignGoal, setCampaignGoal] = useState("");
 
-  // Tab 1: Strategy
-  const [goal, setGoal] = useState(
-    "Increase local engagement and repeat customer visits",
-  );
-  const [strategy, setStrategy] = useState(null);
+  const [messages, setMessages] = useState([
+    {
+      role: "assistant",
+      content:
+        "I am your AI Calendar & Idea Planner. Pick a target month above to generate 3 full calendar versions directly onto your Content Calendar, or chat with me below to brainstorm new post concepts, hooks, and monthly themes.",
+    },
+  ]);
+  const [input, setInput] = useState("");
+  const [conversationId, setConversationId] = useState(null);
+  const [sending, setSending] = useState(false);
+  const [generatingVersions, setGeneratingVersions] = useState(false);
+  const [selectingId, setSelectingId] = useState(null);
+  const [draftVersions, setDraftVersions] = useState([]);
+  const [banner, setBanner] = useState("");
+  const [error, setError] = useState("");
+  const endRef = useRef(null);
 
-  // Tab 2: Captions
-  const [topic, setTopic] = useState("");
-  const [captionPlatform, setCaptionPlatform] = useState("INSTAGRAM");
-  const [variants, setVariants] = useState([]);
-
-  // Tab 3: Monthly Calendar
-  const [postsPerWeek, setPostsPerWeek] = useState(3);
-  const [calPlatforms, setCalPlatforms] = useState(["INSTAGRAM", "LINKEDIN"]);
-  const [calendarDrafts, setCalendarDrafts] = useState([]);
-  const [committing, setCommitting] = useState(false);
-
-  const notify = (msg, type = "ok") => {
-    setToast({ msg, type });
-    setTimeout(() => setToast(null), 3500);
-  };
-
-  const refreshHistory = () =>
-    getAiHistory(wid)
-      .then(setHistory)
-      .catch(() => {});
+  const loadDraftVersions = useCallback(async () => {
+    try {
+      const data = await listCalendarDraftVersions(workspaceId);
+      setDraftVersions(Array.isArray(data) ? data : []);
+    } catch {
+      // ignore initial load error
+    }
+  }, [workspaceId]);
 
   useEffect(() => {
-    if (!wid) return;
-    getBusinessProfile(wid)
-      .then(setProfile)
-      .catch(() => {});
-    refreshHistory();
-  }, [wid]);
+    if (workspaceId) loadDraftVersions();
+  }, [workspaceId, loadDraftVersions]);
 
-  const handleGenerateStrategy = async (e) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const res = await generateBrandStrategy(wid, { goal });
-      setStrategy(res);
-      refreshHistory();
-    } catch (err) {
-      notify(err.message || "Failed to generate strategy.", "err");
-    } finally {
-      setBusy(false);
-    }
-  };
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, sending]);
 
-  const handleGenerateCaptions = async (e) => {
-    e.preventDefault();
-    if (!topic.trim()) {
-      notify("Enter a topic or product announcement first.", "err");
-      return;
-    }
-    setBusy(true);
+  async function handleGenerateVersions(e) {
+    if (e) e.preventDefault();
+    setError("");
+    setBanner("");
+    setGeneratingVersions(true);
     try {
-      const res = await generateCaptions(wid, {
-        topic: topic.trim(),
-        platform: captionPlatform,
+      const monthName = `${MONTHS[targetMonth - 1]} ${targetYear}`;
+      const versions = await generateCalendarVersions(workspaceId, {
+        prompt:
+          campaignGoal.trim() ||
+          `Create 3 distinct monthly content calendar strategies for ${monthName}`,
+        versionsCount: 3,
+        year: Number(targetYear),
+        month: Number(targetMonth),
       });
-      setVariants(res.variants);
-      refreshHistory();
+      setDraftVersions(Array.isArray(versions) ? versions : []);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: "assistant",
+          content: `Generated ${versions.length} calendar versions for ${monthName}. Compare the dates & topics above, then click Select Version to place every post directly onto your calendar.`,
+        },
+      ]);
     } catch (err) {
-      notify(err.message || "Failed to generate captions.", "err");
+      setError(errorMessage(err));
     } finally {
-      setBusy(false);
+      setGeneratingVersions(false);
     }
-  };
+  }
 
-  const handleSaveVariantAsDraft = async (v) => {
+  async function handleSelectVersion(planId) {
+    setSelectingId(planId);
+    setError("");
+    setBanner("");
     try {
-      await createPost(wid, {
-        title: `${topic.trim()} (${v.angle})`,
-        masterCaption: v.caption,
-        hashtags: v.hashtags,
-        cta: v.cta,
-        status: "DRAFT",
-        platforms: [{ platform: captionPlatform, customCaption: "" }],
+      const res = await selectCalendarVersion(workspaceId, planId);
+      setDraftVersions([]);
+      setBanner(
+        `Committed ${res.createdConceptPosts} dated concept slot(s) directly to your Content Calendar! Redirecting to Calendar...`,
+      );
+      setTimeout(() => {
+        router.push(`/w/${workspaceId}/calendar`);
+      }, 1200);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSelectingId(null);
+    }
+  }
+
+  async function handleSend(promptText) {
+    const text = (promptText ?? input).trim();
+    if (!text || sending) return;
+
+    setError("");
+    setBanner("");
+    setInput("");
+    setMessages((prev) => [...prev, { role: "user", content: text }]);
+    setSending(true);
+
+    try {
+      const res = await sendAgentMessage(workspaceId, {
+        message: text,
+        conversationId,
       });
-      notify("Saved to Content Studio as Draft!");
-    } catch (err) {
-      notify(err.message || "Could not save draft.", "err");
-    }
-  };
 
-  const toggleCalPlatform = (p) => {
-    setCalPlatforms((prev) =>
-      prev.includes(p)
-        ? prev.length > 1
-          ? prev.filter((x) => x !== p)
-          : prev
-        : [...prev, p],
-    );
-  };
+      if (res?.conversationId) setConversationId(res.conversationId);
 
-  const handleGenerateCalendar = async (e) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const res = await generateMonthlyCalendar(wid, {
-        postsPerWeek,
-        platforms: calPlatforms,
-      });
-      setCalendarDrafts(res.items);
-      refreshHistory();
+      const replyText =
+        res?.reply ||
+        res?.message ||
+        res?.content ||
+        "Done! You can review your calendar concepts on the Content Calendar.";
+
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", content: replyText },
+      ]);
     } catch (err) {
-      notify(err.message || "Failed to generate monthly calendar.", "err");
+      setError(errorMessage(err));
     } finally {
-      setBusy(false);
+      setSending(false);
     }
-  };
-
-  const handleCommitCalendar = async () => {
-    if (calendarDrafts.length === 0) return;
-    setCommitting(true);
-    try {
-      const saved = await commitCalendarItemsToDrafts(wid, calendarDrafts);
-      notify(`Persisted ${saved.length} posts into your Content Calendar!`);
-      setTimeout(() => router.push(`/w/${wid}/calendar`), 900);
-    } catch (err) {
-      notify(err.message || "Failed to persist calendar.", "err");
-    } finally {
-      setCommitting(false);
-    }
-  };
+  }
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
-          <Link
-            href={`/w/${wid}/studio`}
-            className="text-xs inline-flex items-center gap-1.5 hover:underline"
-            style={{ color: "var(--muted)" }}
-          >
-            <ArrowLeft size={14} /> Back to Content Studio
-          </Link>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-2xl font-medium">AI Content Studio</h1>
-            <span className="pill" style={{ color: "var(--accent-text)" }}>
-              Brand-Grounded
-            </span>
+    <div className="mx-auto max-w-6xl space-y-5">
+      {/* Header + Month-Scoped Calendar Generator */}
+      <div className="ds-panel p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div
+              className="inline-flex items-center gap-2 text-xs font-medium"
+              style={{ color: "var(--accent-text)" }}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Calendar Planner & Idea Studio</span>
+            </div>
+            <h1 className="text-2xl sm:text-3xl">AI Calendar & Ideas</h1>
+            <p className="text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
+              Plan a full month of dated posts aligned with your plan quotas, or brainstorm fresh content ideas below.
+            </p>
           </div>
+
+          <Link href={`/w/${workspaceId}/calendar`} className="ds-btn text-xs shrink-0">
+            Open Content Calendar <ArrowUpRight className="h-3.5 w-3.5" />
+          </Link>
         </div>
 
-        {profile && (
-          <div className="ds-well px-3.5 py-2 text-xs flex items-center gap-2">
-            <span style={{ color: "var(--muted)" }}>Context:</span>
-            <span className="font-medium">
-              {profile.industry || "General Brand"}
-            </span>
-            {profile.brandTone && (
-              <span className="pill">{profile.brandTone}</span>
+        <form
+          onSubmit={handleGenerateVersions}
+          className="grid sm:grid-cols-12 gap-2.5 pt-2 border-t"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <select
+            className="ds-input text-xs sm:col-span-3"
+            value={targetMonth}
+            onChange={(e) => setTargetMonth(Number(e.target.value))}
+          >
+            {MONTHS.map((m, idx) => (
+              <option key={m} value={idx + 1}>
+                {m}
+              </option>
+            ))}
+          </select>
+
+          <select
+            className="ds-input text-xs sm:col-span-2"
+            value={targetYear}
+            onChange={(e) => setTargetYear(Number(e.target.value))}
+          >
+            {[now.getFullYear(), now.getFullYear() + 1].map((y) => (
+              <option key={y} value={y}>
+                {y}
+              </option>
+            ))}
+          </select>
+
+          <input
+            type="text"
+            className="ds-input text-xs sm:col-span-4"
+            placeholder="Monthly theme / goal (e.g. Winter drinks launch & BOGO)..."
+            value={campaignGoal}
+            onChange={(e) => setCampaignGoal(e.target.value)}
+          />
+
+          <button
+            type="submit"
+            disabled={generatingVersions}
+            className="ds-btn ds-btn-primary text-xs justify-center sm:col-span-3"
+          >
+            {generatingVersions ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <CalendarDays className="h-3.5 w-3.5" />
             )}
-          </div>
-        )}
+            <span>
+              {generatingVersions ? "Planning Month..." : "Generate 3 Month Plans"}
+            </span>
+          </button>
+        </form>
       </div>
 
-      {toast && (
+      {banner && (
         <div
-          role="status"
-          className="ds-sm px-4 py-3 text-sm font-medium"
-          style={{
-            color: toast.type === "err" ? "var(--c-err)" : "var(--c-ok)",
-          }}
+          className="ds-well p-3.5 text-xs flex items-center justify-between gap-3"
+          style={{ color: "var(--c-ok)" }}
         >
-          {toast.msg}
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            {banner}
+          </span>
+          <Link
+            href={`/w/${workspaceId}/calendar`}
+            className="underline font-medium shrink-0"
+          >
+            Go to Calendar
+          </Link>
         </div>
       )}
 
-      {/* Mode Selector Tabs */}
-      <div className="flex flex-wrap gap-2">
-        {TABS.map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            onClick={() => setTab(id)}
-            className={`ds-btn ${tab === id ? "ds-btn-primary" : ""}`}
-          >
-            <Icon size={16} /> {label}
-          </button>
-        ))}
-      </div>
-
-      <div className="grid lg:grid-cols-3 gap-6 items-start">
-        {/* Main Generator Column (2/3 width) */}
-        <div className="lg:col-span-2 space-y-6">
-          {/* TAB 1: STRATEGY */}
-          {tab === "strategy" && (
-            <>
-              <form
-                onSubmit={handleGenerateStrategy}
-                className="ds-panel p-6 space-y-4"
-              >
-                <h2 className="text-lg font-medium">
-                  Generate Brand Strategy & Content Pillars
-                </h2>
-                <p className="text-sm" style={{ color: "var(--muted)" }}>
-                  Analyzes your Business Profile (audience, tone, offerings) to
-                  recommend content pillars and optimal posting windows.
-                </p>
-                <div>
-                  <label className="block text-xs font-medium mb-1">
-                    Primary Campaign Objective
-                  </label>
-                  <input
-                    className="ds-input"
-                    value={goal}
-                    onChange={(e) => setGoal(e.target.value)}
-                    placeholder="e.g. Launch new seasonal menu, generate B2B leads..."
-                  />
-                </div>
-                <button
-                  disabled={busy}
-                  type="submit"
-                  className="ds-btn ds-btn-primary"
-                >
-                  <Sparkles size={16} />{" "}
-                  {busy ? "Analyzing brand..." : "Generate Strategy"}
-                </button>
-              </form>
-
-              {strategy && (
-                <div className="space-y-4">
-                  <div className="ds-panel p-6 space-y-3">
-                    <h3 className="text-base font-medium">
-                      Brand Voice & Positioning
-                    </h3>
-                    <p className="text-sm leading-relaxed">
-                      {strategy.brandVoiceAnalysis}
-                    </p>
-                    <p className="text-sm" style={{ color: "var(--muted)" }}>
-                      <strong>Target Audience Focus:</strong>{" "}
-                      {strategy.refinedAudience}
-                    </p>
-                  </div>
-
-                  <div className="grid sm:grid-cols-2 gap-4">
-                    {strategy.contentPillars.map((pillar) => (
-                      <div
-                        key={pillar.title}
-                        className="ds-panel p-5 space-y-2"
-                      >
-                        <div className="flex items-center justify-between">
-                          <h4 className="font-medium">{pillar.title}</h4>
-                          <span
-                            className="pill"
-                            style={{ color: "var(--accent-text)" }}
-                          >
-                            {pillar.ratio}
-                          </span>
-                        </div>
-                        <p
-                          className="text-sm"
-                          style={{ color: "var(--muted)" }}
-                        >
-                          {pillar.description}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="ds-panel p-5">
-                    <h3 className="text-base font-medium mb-3">
-                      Suggested Posting Cadence
-                    </h3>
-                    <table className="ds-table">
-                      <thead>
-                        <tr>
-                          <th>Platform</th>
-                          <th>Best Days</th>
-                          <th>Peak Window</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {strategy.recommendedSchedule.map((row) => (
-                          <tr key={row.platform}>
-                            <td>
-                              <span className="pill">{row.platform}</span>
-                            </td>
-                            <td>{row.bestDays}</td>
-                            <td style={{ color: "var(--muted)" }}>
-                              {row.bestTime}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-
-          {/* TAB 2: CAPTIONS */}
-          {tab === "captions" && (
-            <>
-              <form
-                onSubmit={handleGenerateCaptions}
-                className="ds-panel p-6 space-y-4"
-              >
-                <h2 className="text-lg font-medium">
-                  Generate Platform Captions, Hashtags & CTAs
-                </h2>
-                <div className="grid sm:grid-cols-3 gap-4">
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium mb-1">
-                      Post Topic or Offer *
-                    </label>
-                    <input
-                      className="ds-input"
-                      placeholder="e.g. Weekend pour-over tasting flight"
-                      value={topic}
-                      onChange={(e) => setTopic(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium mb-1">
-                      Target Platform
-                    </label>
-                    <select
-                      className="ds-input"
-                      value={captionPlatform}
-                      onChange={(e) => setCaptionPlatform(e.target.value)}
-                    >
-                      {PLATFORMS.slice(0, 4).map((p) => (
-                        <option key={p} value={p}>
-                          {p}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-                <button
-                  disabled={busy}
-                  type="submit"
-                  className="ds-btn ds-btn-primary"
-                >
-                  <Sparkles size={16} />{" "}
-                  {busy ? "Writing variants..." : "Generate 3 Variants"}
-                </button>
-              </form>
-
-              {variants.length > 0 && (
-                <div className="space-y-4">
-                  {variants.map((v, idx) => (
-                    <div key={idx} className="ds-panel p-5 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span
-                          className="pill"
-                          style={{ color: "var(--accent-text)" }}
-                        >
-                          {v.angle}
-                        </span>
-                        {editable && (
-                          <button
-                            onClick={() => handleSaveVariantAsDraft(v)}
-                            className="ds-btn !py-1.5 !px-3 text-xs"
-                          >
-                            <PlusCircle size={14} /> Save as Draft
-                          </button>
-                        )}
-                      </div>
-                      <p className="text-sm whitespace-pre-line leading-relaxed">
-                        {v.caption}
-                      </p>
-                      <div
-                        className="text-xs space-y-1 pt-2 border-t"
-                        style={{ borderColor: "var(--border)" }}
-                      >
-                        <div>
-                          <strong>CTA:</strong> {v.cta}
-                        </div>
-                        <div style={{ color: "var(--accent-text)" }}>
-                          {v.hashtags}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-
-          {/* TAB 3: MONTHLY CALENDAR */}
-          {tab === "calendar" && (
-            <>
-              <form
-                onSubmit={handleGenerateCalendar}
-                className="ds-panel p-6 space-y-4"
-              >
-                <h2 className="text-lg font-medium">
-                  Generate Persisted 4-Week Content Calendar
-                </h2>
-                <p className="text-sm" style={{ color: "var(--muted)" }}>
-                  Generates a structured multi-week plan once. Review or prune
-                  items below before saving them as persistent Drafts.
-                </p>
-
-                <div className="grid sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium mb-1">
-                      Posts per Week
-                    </label>
-                    <select
-                      className="ds-input"
-                      value={postsPerWeek}
-                      onChange={(e) => setPostsPerWeek(Number(e.target.value))}
-                    >
-                      <option value={2}>2 posts / week (8 total)</option>
-                      <option value={3}>3 posts / week (12 total)</option>
-                      <option value={4}>4 posts / week (16 total)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium mb-1">
-                      Platforms to Rotate
-                    </label>
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      {["INSTAGRAM", "LINKEDIN", "FACEBOOK"].map((p) => (
-                        <button
-                          type="button"
-                          key={p}
-                          onClick={() => toggleCalPlatform(p)}
-                          className={`ds-btn !py-1 !px-2.5 text-xs ${calPlatforms.includes(p) ? "ds-btn-primary" : ""}`}
-                        >
-                          {p}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-                <button
-                  disabled={busy}
-                  type="submit"
-                  className="ds-btn ds-btn-primary"
-                >
-                  <Sparkles size={16} />{" "}
-                  {busy ? "Building monthly plan..." : "Generate Monthly Plan"}
-                </button>
-              </form>
-
-              {calendarDrafts.length > 0 && (
-                <div className="ds-panel p-6 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h3 className="text-base font-medium">
-                        Review Generated Plan ({calendarDrafts.length} posts)
-                      </h3>
-                      <p className="text-xs" style={{ color: "var(--muted)" }}>
-                        Remove any post you don&apos;t want, then persist the
-                        rest to your Calendar.
-                      </p>
-                    </div>
-                    {editable && (
-                      <button
-                        disabled={committing}
-                        onClick={handleCommitCalendar}
-                        className="ds-btn ds-btn-primary"
-                      >
-                        <CheckCircle2 size={16} />{" "}
-                        {committing
-                          ? "Saving..."
-                          : "Save Plan to Calendar as Drafts"}
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="space-y-3">
-                    {calendarDrafts.map((item) => (
-                      <div
-                        key={item.tempId}
-                        className="ds-well p-4 flex items-start justify-between gap-4"
-                      >
-                        <div className="space-y-1.5 min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="pill">{item.platforms[0]}</span>
-                            <span
-                              className="pill"
-                              style={{ color: "var(--accent-text)" }}
-                            >
-                              {item.pillar}
-                            </span>
-                            <span
-                              className="text-xs flex items-center gap-1"
-                              style={{ color: "var(--muted)" }}
-                            >
-                              <Clock size={12} />{" "}
-                              {new Date(
-                                item.suggestedDate,
-                              ).toLocaleDateString()}
-                            </span>
-                          </div>
-                          <div className="font-medium text-sm">
-                            {item.title}
-                          </div>
-                          <p
-                            className="text-xs"
-                            style={{ color: "var(--muted)" }}
-                          >
-                            {item.masterCaption}
-                          </p>
-                        </div>
-                        <button
-                          onClick={() =>
-                            setCalendarDrafts((prev) =>
-                              prev.filter((x) => x.tempId !== item.tempId),
-                            )
-                          }
-                          className="ds-btn !p-2"
-                          style={{ color: "var(--c-err)" }}
-                          aria-label="Remove item"
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </>
-          )}
+      {error && (
+        <div className="ds-well p-3.5 text-xs" style={{ color: "var(--c-err)" }}>
+          {error}
         </div>
+      )}
 
-        {/* Right Sidebar: AI Generation History (1/3 width) */}
-        <aside className="ds-panel p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <History size={16} style={{ color: "var(--accent)" }} />
-            <h2 className="text-base font-medium">Generation History</h2>
+      {/* Calendar Version Comparison Panel */}
+      {draftVersions.length > 0 && (
+        <div className="ds-panel p-5 space-y-4">
+          <div>
+            <h2 className="text-lg font-medium">
+              Compare Calendar Plans ({draftVersions.length})
+            </h2>
+            <p className="text-xs" style={{ color: "var(--muted)" }}>
+              Selecting a version places every post directly on its calendar date and deletes unselected drafts.
+            </p>
           </div>
 
-          {history.length === 0 ? (
-            <p className="text-xs" style={{ color: "var(--muted)" }}>
-              No generations recorded yet.
-            </p>
-          ) : (
-            <ul className="space-y-3">
-              {history.map((h) => (
-                <li key={h.id} className="ds-well p-3 space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span
-                      className="pill text-[11px]"
+          <div className="grid md:grid-cols-3 gap-4">
+            {draftVersions.map((v) => (
+              <div
+                key={v.planId}
+                className="ds-well p-4 flex flex-col justify-between gap-4"
+              >
+                <div className="space-y-2.5">
+                  <div>
+                    <h3 className="text-sm font-semibold">{v.versionLabel}</h3>
+                    <p className="text-xs mt-1" style={{ color: "var(--muted)" }}>
+                      {v.strategySummary}
+                    </p>
+                  </div>
+
+                  <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                    {(v.slots || []).map((s, idx) => (
+                      <div
+                        key={idx}
+                        className="p-2 rounded-lg text-[11px] border space-y-0.5"
+                        style={{
+                          borderColor: "var(--border)",
+                          background: "var(--surface)",
+                        }}
+                      >
+                        <div
+                          className="flex items-center justify-between gap-1 font-mono text-[10px]"
+                          style={{ color: "var(--muted)" }}
+                        >
+                          <span>
+                            {s.date} · {s.time}
+                          </span>
+                          <span>
+                            {s.platform} · {s.contentType}
+                          </span>
+                        </div>
+                        <div className="font-medium">{s.topic}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={selectingId !== null}
+                  onClick={() => handleSelectVersion(v.planId)}
+                  className="ds-btn ds-btn-primary w-full justify-center text-xs"
+                >
+                  {selectingId === v.planId ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Check className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {selectingId === v.planId
+                      ? "Placing on Calendar..."
+                      : `Use This Calendar (${(v.slots || []).length} posts)`}
+                  </span>
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Calendar Idea Brainstorming Chat */}
+      <div className="ds-panel flex flex-col h-[50vh] min-h-[360px]">
+        <div
+          className="px-5 py-3 border-b flex items-center gap-2 text-xs font-medium"
+          style={{ borderColor: "var(--border)", color: "var(--muted)" }}
+        >
+          <Lightbulb className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+          <span>Calendar Idea & Concept Brainstormer</span>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {messages.map((msg, idx) => {
+            const isUser = msg.role === "user";
+            return (
+              <div
+                key={idx}
+                className={`flex items-start gap-3 ${isUser ? "justify-end" : "justify-start"}`}
+              >
+                {!isUser && (
+                  <div className="ds-well h-8 w-8 rounded-full flex items-center justify-center shrink-0">
+                    <Bot
+                      className="h-4 w-4"
                       style={{ color: "var(--accent-text)" }}
-                    >
-                      {h.type}
-                    </span>
-                    <span
-                      className="text-[11px]"
+                    />
+                  </div>
+                )}
+
+                <div
+                  className="max-w-[82%] rounded-2xl px-4 py-3 text-sm leading-relaxed"
+                  style={
+                    isUser
+                      ? {
+                          background: "var(--accent)",
+                          color: "var(--accent-ink)",
+                        }
+                      : { background: "var(--well)", color: "var(--text)" }
+                  }
+                >
+                  <p className="whitespace-pre-wrap">{msg.content}</p>
+                </div>
+
+                {isUser && (
+                  <div className="ds-well h-8 w-8 rounded-full flex items-center justify-center shrink-0">
+                    <User
+                      className="h-4 w-4"
                       style={{ color: "var(--muted)" }}
-                    >
-                      {new Date(h.createdAt).toLocaleTimeString([], {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })}
-                    </span>
+                    />
                   </div>
-                  <div className="text-xs font-medium">{h.promptSummary}</div>
-                  <div
-                    className="text-[11px]"
-                    style={{ color: "var(--muted)" }}
-                  >
-                    {h.model}
-                  </div>
-                </li>
-              ))}
-            </ul>
+                )}
+              </div>
+            );
+          })}
+
+          {sending && (
+            <div
+              className="flex items-center gap-3 text-xs"
+              style={{ color: "var(--muted)" }}
+            >
+              <div className="ds-well h-8 w-8 rounded-full flex items-center justify-center">
+                <Loader2
+                  className="h-4 w-4 animate-spin"
+                  style={{ color: "var(--accent-text)" }}
+                />
+              </div>
+              <span>Brainstorming calendar ideas with your brand memory...</span>
+            </div>
           )}
-        </aside>
+          <div ref={endRef} />
+        </div>
+
+        {/* Idea Prompt Chips */}
+        <div
+          className="px-4 py-2.5 border-t flex gap-2 overflow-x-auto"
+          style={{ borderColor: "var(--border)" }}
+        >
+          {IDEA_PROMPTS.map((q) => (
+            <button
+              key={q}
+              type="button"
+              onClick={() => handleSend(q)}
+              disabled={sending}
+              className="ds-well px-3 py-1.5 rounded-full text-xs whitespace-nowrap hover:opacity-80 transition-opacity"
+              style={{ color: "var(--muted)" }}
+            >
+              {q}
+            </button>
+          ))}
+        </div>
+
+        {/* Input Bar */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleSend();
+          }}
+          className="p-3.5 border-t flex items-center gap-2.5"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <input
+            type="text"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="Ask for new calendar ideas, festival campaigns, carousel series, or reel hooks..."
+            className="ds-input flex-1"
+            disabled={sending}
+          />
+          <button
+            type="submit"
+            disabled={sending || !input.trim()}
+            className="ds-btn ds-btn-primary px-4 py-2.5 shrink-0"
+          >
+            <Send className="h-4 w-4" />
+            <span className="hidden sm:inline">Send</span>
+          </button>
+        </form>
       </div>
     </div>
   );

@@ -1,6 +1,8 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+
+import { useEffect, useMemo, useState, useCallback } from "react";
 import { useParams } from "next/navigation";
+import Link from "next/link";
 import {
   ChevronLeft,
   ChevronRight,
@@ -8,30 +10,46 @@ import {
   List,
   Columns,
   Plus,
-  Clock,
-  CheckCircle2,
   Sparkles,
+  Loader2,
+  Play,
+  CalendarCheck2,
+  Bot,
 } from "lucide-react";
-import Link from "next/link";
+import { errorMessage } from "@/lib/api";
 import { useWorkspace } from "@/context/WorkspaceContext";
 import { canEditContent, canManageWorkspace } from "@/lib/permissions";
 import {
   getPosts,
   createPost,
-  transitionPostStatus,
-  PLATFORMS,
+  updatePost,
+  deletePost,
 } from "@/lib/contentApi";
-import Modal from "@/components/ui/Modal";
+import {
+  getQuotaUsage,
+  enqueueAllConceptPosts,
+  enqueuePostGeneration,
+  listGenerationJobs,
+  listSocialConnections,
+  autoScheduleUnscheduled,
+} from "@/lib/automationApi";
+import AiCalendarBuilderModal from "@/components/calendar/AiCalendarBuilderModal";
+import CalendarDayModal from "@/components/calendar/CalendarDayModal";
+import PostReviewLightbox from "@/components/review/PostReviewLightbox";
 
-const STATUS_COLORS = {
-  DRAFT: "var(--muted)",
-  PENDING_APPROVAL: "var(--c-warn)",
-  APPROVED: "var(--c-ok)",
-  SCHEDULED: "var(--c-info)",
-  PUBLISHING: "var(--c-info)",
-  PUBLISHED: "var(--c-ok)",
-  FAILED: "var(--c-err)",
-  CANCELLED: "var(--muted)",
+const STATUS_STYLE = {
+  DRAFT: { label: "Concept (Not Generated)", bg: "#dc2626", text: "#ffffff" },
+  PENDING_APPROVAL: {
+    label: "Generated (Needs Approval)",
+    bg: "#f87171",
+    text: "#111827",
+  },
+  APPROVED: { label: "Approved / Scheduled", bg: "#f97316", text: "#ffffff" },
+  SCHEDULED: { label: "Approved / Scheduled", bg: "#f97316", text: "#ffffff" },
+  PUBLISHING: { label: "Publishing...", bg: "#f97316", text: "#ffffff" },
+  PUBLISHED: { label: "Published", bg: "#16a34a", text: "#ffffff" },
+  FAILED: { label: "Failed", bg: "#111827", text: "#ffffff" },
+  CANCELLED: { label: "Cancelled", bg: "#6b7280", text: "#ffffff" },
 };
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -50,9 +68,23 @@ function isSameDay(a, b) {
 
 function toLocalInput(dateObj) {
   const pad = (n) => String(n).padStart(2, "0");
-  return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())}T${pad(
-    dateObj.getHours(),
-  )}:${pad(dateObj.getMinutes())}`;
+  return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(
+    dateObj.getDate(),
+  )}T${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}`;
+}
+
+function resolvePostDate(post) {
+  if (post.scheduledAt) {
+    const d = new Date(post.scheduledAt);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  const text = post.masterCaption || post.body || "";
+  const match = text.match(/(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/);
+  if (match) {
+    const d = new Date(`${match[1]}T${match[2]}:00`);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  return null;
 }
 
 export default function ContentCalendarPage() {
@@ -65,63 +97,122 @@ export default function ContentCalendarPage() {
   const approvable = canManageWorkspace(role);
 
   const [posts, setPosts] = useState([]);
+  const [allowedPlatforms, setAllowedPlatforms] = useState(["FACEBOOK"]);
+  const [quota, setQuota] = useState(null);
+  const [connections, setConnections] = useState([]);
+  const [queueJobs, setQueueJobs] = useState([]);
+  const [queuingMonth, setQueuingMonth] = useState(false);
+  const [autoPlacing, setAutoPlacing] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [view, setView] = useState("MONTH"); // MONTH | WEEK | LIST
+  const [view, setView] = useState("MONTH");
   const [cursorDate, setCursorDate] = useState(() => new Date());
   const [platformFilter, setPlatformFilter] = useState("ALL");
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [toast, setToast] = useState(null);
 
-  // Reschedule / Inspect Modal
-  const [selectedPost, setSelectedPost] = useState(null);
-  const [rescheduleAt, setRescheduleAt] = useState("");
-
-  // Quick-Create Modal
-  const [quickOpen, setQuickOpen] = useState(false);
-  const [quickForm, setQuickForm] = useState({
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [selectedDay, setSelectedDay] = useState(null);
+  const [editingPostId, setEditingPostId] = useState(null);
+  const [editForm, setEditForm] = useState(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [addingOnDay, setAddingOnDay] = useState(false);
+  const [newDayPost, setNewDayPost] = useState({
     title: "",
     masterCaption: "",
-    platform: "INSTAGRAM",
+    hashtags: "",
+    cta: "",
+    platform: "FACEBOOK",
     scheduledAt: "",
+    asConcept: true,
   });
+  const [reviewPost, setReviewPost] = useState(null);
+  const [busyPostId, setBusyPostId] = useState(null);
 
   const notify = (msg, type = "ok") => {
     setToast({ msg, type });
-    setTimeout(() => setToast(null), 3200);
+    setTimeout(() => setToast(null), 4000);
   };
 
-  const loadPosts = async () => {
+  const loadCalendar = useCallback(async () => {
     if (!wid) return;
     setLoading(true);
     try {
-      const data = await getPosts(wid, {
-        status: statusFilter,
-        platform: platformFilter,
-      });
-      setPosts(data);
+      const [data, quotaRes, jobs, conns] = await Promise.all([
+        getPosts(wid, { status: statusFilter, platform: platformFilter }),
+        getQuotaUsage(wid).catch(() => null),
+        listGenerationJobs(wid).catch(() => []),
+        listSocialConnections(wid).catch(() => []),
+      ]);
+      setPosts(Array.isArray(data) ? data : []);
+      if (quotaRes) {
+        setQuota(quotaRes);
+        if (quotaRes.allowedPlatforms?.length) {
+          setAllowedPlatforms(quotaRes.allowedPlatforms);
+        }
+      }
+      setQueueJobs(Array.isArray(jobs) ? jobs : []);
+      setConnections(Array.isArray(conns) ? conns : []);
     } catch (err) {
-      notify(err.message || "Could not load calendar.", "err");
+      notify(errorMessage(err) || "Could not load calendar.", "err");
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    loadPosts();
   }, [wid, statusFilter, platformFilter]);
 
-  const scheduledPosts = useMemo(
-    () => posts.filter((p) => Boolean(p.scheduledAt)),
-    [posts],
+  useEffect(() => {
+    loadCalendar();
+  }, [loadCalendar]);
+
+  const activeQueueCount = useMemo(
+    () =>
+      queueJobs.filter((j) => j.status === "QUEUED" || j.status === "PROCESSING")
+        .length,
+    [queueJobs],
   );
-  const unscheduledDrafts = useMemo(
-    () => posts.filter((p) => !p.scheduledAt),
+
+  useEffect(() => {
+    if (activeQueueCount === 0) return;
+    const t = setInterval(() => {
+      loadCalendar();
+    }, 6000);
+    return () => clearInterval(t);
+  }, [activeQueueCount, loadCalendar]);
+
+  const enrichedPosts = useMemo(
+    () =>
+      posts.map((p) => ({
+        ...p,
+        _calendarDate: resolvePostDate(p),
+      })),
     [posts],
   );
 
-  // Month grid cells (35 or 42 days covering full weeks)
+  const scheduledPosts = useMemo(
+    () => enrichedPosts.filter((p) => Boolean(p._calendarDate)),
+    [enrichedPosts],
+  );
+
+  const unscheduledDrafts = useMemo(
+    () => enrichedPosts.filter((p) => !p._calendarDate),
+    [enrichedPosts],
+  );
+
+  const currentYear = cursorDate.getFullYear();
+  const currentMonth = cursorDate.getMonth() + 1;
+
+  const currentMonthDraftCount = useMemo(
+    () =>
+      scheduledPosts.filter(
+        (p) =>
+          p.status === "DRAFT" &&
+          p._calendarDate.getFullYear() === currentYear &&
+          p._calendarDate.getMonth() + 1 === currentMonth,
+      ).length,
+    [scheduledPosts, currentYear, currentMonth],
+  );
+
   const monthDays = useMemo(() => {
-    const first = new Date(cursorDate.getFullYear(), cursorDate.getMonth(), 1);
+    const first = new Date(currentYear, cursorDate.getMonth(), 1);
     const start = new Date(first);
     start.setDate(first.getDate() - first.getDay());
     const cells = [];
@@ -131,9 +222,8 @@ export default function ContentCalendarPage() {
       cells.push(d);
     }
     return cells;
-  }, [cursorDate]);
+  }, [cursorDate, currentYear]);
 
-  // Week grid cells (7 days around cursorDate)
   const weekDays = useMemo(() => {
     const start = startOfDay(cursorDate);
     start.setDate(start.getDate() - start.getDay());
@@ -151,63 +241,10 @@ export default function ContentCalendarPage() {
     setCursorDate(next);
   };
 
-  const openReschedule = (post) => {
-    setSelectedPost(post);
-    const defaultDate = post.scheduledAt
-      ? new Date(post.scheduledAt)
-      : new Date(Date.now() + 86400000);
-    setRescheduleAt(toLocalInput(defaultDate));
-  };
-
-  const handleRescheduleSubmit = async (e) => {
-    e.preventDefault();
-    if (!selectedPost || !rescheduleAt) return;
-    try {
-      await transitionPostStatus(wid, selectedPost.id, {
-        action: "SCHEDULE",
-        scheduledAt: new Date(rescheduleAt).toISOString(),
-      });
-      notify("Post scheduled on calendar.");
-      setSelectedPost(null);
-      await loadPosts();
-    } catch (err) {
-      notify(err.message || "Failed to schedule post.", "err");
-    }
-  };
-
-  const openQuickCreate = (dayDate) => {
-    const slot = new Date(dayDate);
-    slot.setHours(11, 0, 0, 0);
-    setQuickForm({
-      title: "",
-      masterCaption: "",
-      platform: "INSTAGRAM",
-      scheduledAt: toLocalInput(slot),
-    });
-    setQuickOpen(true);
-  };
-
-  const handleQuickCreate = async (e) => {
-    e.preventDefault();
-    if (!quickForm.title.trim() || !quickForm.masterCaption.trim()) {
-      notify("Title and caption are required.", "err");
-      return;
-    }
-    try {
-      await createPost(wid, {
-        title: quickForm.title.trim(),
-        masterCaption: quickForm.masterCaption.trim(),
-        scheduledAt: new Date(quickForm.scheduledAt).toISOString(),
-        status: approvable ? "SCHEDULED" : "PENDING_APPROVAL",
-        platforms: [{ platform: quickForm.platform, customCaption: "" }],
-      });
-      notify(approvable ? "Post scheduled!" : "Post submitted for approval!");
-      setQuickOpen(false);
-      await loadPosts();
-    } catch (err) {
-      notify(err.message || "Could not create post.", "err");
-    }
-  };
+  const currentMonthLabel = cursorDate.toLocaleDateString([], {
+    month: "long",
+    year: "numeric",
+  });
 
   const periodLabel =
     view === "WEEK"
@@ -215,34 +252,297 @@ export default function ContentCalendarPage() {
           [],
           { month: "short", day: "numeric", year: "numeric" },
         )}`
-      : cursorDate.toLocaleDateString([], { month: "long", year: "numeric" });
+      : currentMonthLabel;
+
+  const selectedDayPosts = useMemo(() => {
+    if (!selectedDay) return [];
+    return scheduledPosts
+      .filter((p) => isSameDay(p._calendarDate, selectedDay))
+      .sort((a, b) => a._calendarDate - b._calendarDate);
+  }, [selectedDay, scheduledPosts]);
+
+  async function handleQueueMonth() {
+    setQueuingMonth(true);
+    try {
+      const res = await enqueueAllConceptPosts(wid, {
+        year: currentYear,
+        month: currentMonth,
+      });
+      notify(
+        `Queued ${res.queued} concept(s) for ${currentMonthLabel}.${
+          res.skipped ? ` (${res.skipped} skipped: ${res.note})` : ""
+        }`,
+      );
+      await loadCalendar();
+    } catch (err) {
+      notify(errorMessage(err) || "Could not queue month.", "err");
+    } finally {
+      setQueuingMonth(false);
+    }
+  }
+
+  async function handleAutoPlaceUnscheduled() {
+    setAutoPlacing(true);
+    try {
+      const res = await autoScheduleUnscheduled(wid, {
+        year: currentYear,
+        month: currentMonth,
+      });
+      notify(
+        `Placed ${res.scheduledCount} post(s) directly onto ${currentMonthLabel} dates!`,
+      );
+      await loadCalendar();
+    } catch (err) {
+      notify(errorMessage(err) || "Failed to place unscheduled posts.", "err");
+    } finally {
+      setAutoPlacing(false);
+    }
+  }
+
+  function openDayModal(dayDate) {
+    setSelectedDay(dayDate);
+    setAddingOnDay(false);
+    setEditingPostId(null);
+    setEditForm(null);
+  }
+
+  function startAddOnDay(dayDate) {
+    const slot = new Date(dayDate);
+    slot.setHours(11, 0, 0, 0);
+    setSelectedDay(dayDate);
+    setEditingPostId(null);
+    setAddingOnDay(true);
+    setNewDayPost({
+      title: "",
+      masterCaption: "",
+      hashtags: "",
+      cta: "",
+      platform: allowedPlatforms[0] || "FACEBOOK",
+      scheduledAt: toLocalInput(slot),
+      asConcept: true,
+    });
+  }
+
+  function startEditPost(post) {
+    setAddingOnDay(false);
+    setEditingPostId(post.id);
+    setEditForm({
+      title: post.title || "",
+      masterCaption: post.masterCaption || post.body || "",
+      hashtags: post.hashtags || "",
+      cta: post.cta || "",
+      platform: post.platforms?.[0]?.platform || allowedPlatforms[0] || "FACEBOOK",
+      status: post.status || "DRAFT",
+      scheduledAt: toLocalInput(post._calendarDate || selectedDay || new Date()),
+    });
+  }
+
+  async function handleSaveEdit(e, postId) {
+    e.preventDefault();
+    if (!editForm?.title?.trim()) return;
+    setSavingEdit(true);
+    try {
+      await updatePost(wid, postId, {
+        title: editForm.title.trim(),
+        masterCaption: editForm.masterCaption.trim(),
+        hashtags: editForm.hashtags.trim(),
+        cta: editForm.cta.trim(),
+        status: editForm.status,
+        scheduledAt: new Date(editForm.scheduledAt).toISOString(),
+        platforms: [{ platform: editForm.platform, customCaption: "" }],
+      });
+      notify("Post updated on calendar.");
+      setEditingPostId(null);
+      setEditForm(null);
+      await loadCalendar();
+    } catch (err) {
+      notify(errorMessage(err) || "Failed to update post.", "err");
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleCreateOnDay(e) {
+    e.preventDefault();
+    if (!newDayPost.title.trim() || !newDayPost.masterCaption.trim()) {
+      notify("Title and caption/concept notes are required.", "err");
+      return;
+    }
+    setSavingEdit(true);
+    try {
+      await createPost(wid, {
+        title: newDayPost.title.trim(),
+        masterCaption: newDayPost.masterCaption.trim(),
+        hashtags: newDayPost.hashtags.trim(),
+        cta: newDayPost.cta.trim(),
+        scheduledAt: new Date(newDayPost.scheduledAt).toISOString(),
+        status: newDayPost.asConcept
+          ? "DRAFT"
+          : approvable
+            ? "SCHEDULED"
+            : "PENDING_APPROVAL",
+        platforms: [{ platform: newDayPost.platform, customCaption: "" }],
+      });
+      notify(
+        newDayPost.asConcept
+          ? "Concept added to date — ready to generate!"
+          : "Post added to date!",
+      );
+      setAddingOnDay(false);
+      await loadCalendar();
+    } catch (err) {
+      notify(errorMessage(err) || "Could not create post.", "err");
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleQueueSingle(postId, isRemake) {
+    setBusyPostId(postId);
+    try {
+      await enqueuePostGeneration(wid, postId, { isRemake });
+      notify(isRemake ? "Remake queued!" : "Generation queued!");
+      await loadCalendar();
+    } catch (err) {
+      notify(errorMessage(err) || "Could not queue post.", "err");
+    } finally {
+      setBusyPostId(null);
+    }
+  }
+
+  async function handleDeletePost(postId) {
+    if (!window.confirm("Remove this post from the calendar?")) return;
+    setBusyPostId(postId);
+    try {
+      await deletePost(wid, postId);
+      notify("Post removed from calendar.");
+      await loadCalendar();
+    } catch (err) {
+      notify(errorMessage(err) || "Could not delete post.", "err");
+    } finally {
+      setBusyPostId(null);
+    }
+  }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-medium">Content Calendar</h1>
           <p className="text-sm mt-1" style={{ color: "var(--muted)" }}>
-            Plan, visualize, and reschedule multi-platform posts across your
-            workspace.
+            Click any date to inspect, edit, generate, remake, or add posts. Queue the whole month in one click.
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <Link href={`/w/${wid}/studio/ai`} className="ds-btn">
-            <Sparkles size={16} style={{ color: "var(--accent)" }} /> AI Monthly
-            Plan
-          </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          {editable && currentMonthDraftCount > 0 && (
+            <button
+              type="button"
+              onClick={handleQueueMonth}
+              disabled={queuingMonth}
+              className="ds-btn ds-btn-primary text-xs"
+            >
+              {queuingMonth ? (
+                <Loader2 size={15} className="animate-spin" />
+              ) : (
+                <Play size={15} />
+              )}
+              Queue {currentMonthLabel} ({currentMonthDraftCount})
+            </button>
+          )}
+
           {editable && (
             <button
-              onClick={() => openQuickCreate(new Date())}
-              className="ds-btn ds-btn-primary"
+              type="button"
+              onClick={() => setBuilderOpen(true)}
+              className="ds-btn text-xs"
             >
-              <Plus size={16} /> Schedule Post
+              <Sparkles size={15} style={{ color: "var(--accent)" }} />
+              Build Month Plan
+            </button>
+          )}
+
+          <Link href={`/w/${wid}/studio/ai`} className="ds-btn text-xs">
+            <Bot size={15} /> AI Versions & Ideas
+          </Link>
+
+          {editable && (
+            <button
+              type="button"
+              onClick={() => startAddOnDay(new Date())}
+              className="ds-btn text-xs"
+            >
+              <Plus size={15} /> Quick Post
             </button>
           )}
         </div>
+      </div>
+
+      {/* Compact Banner for any Legacy Undated Posts */}
+      {unscheduledDrafts.length > 0 && (
+        <div
+          className="ds-panel p-4 flex flex-wrap items-center justify-between gap-3 border"
+          style={{
+            borderColor: "color-mix(in srgb, var(--accent) 45%, var(--border))",
+            background: "color-mix(in srgb, var(--accent) 7%, var(--surface))",
+          }}
+        >
+          <div className="space-y-0.5">
+            <p className="text-sm font-medium">
+              {unscheduledDrafts.length} post{unscheduledDrafts.length > 1 ? "s" : ""} currently have no calendar date
+            </p>
+            <p className="text-xs" style={{ color: "var(--muted)" }}>
+              Place them onto {currentMonthLabel} dates automatically so every post is visible inside the calendar.
+            </p>
+          </div>
+          {editable && (
+            <button
+              type="button"
+              onClick={handleAutoPlaceUnscheduled}
+              disabled={autoPlacing}
+              className="ds-btn ds-btn-primary text-xs shrink-0"
+            >
+              {autoPlacing ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <CalendarCheck2 size={14} />
+              )}
+              Place {unscheduledDrafts.length} Posts on {currentMonthLabel}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* 5-Color Legend + Live Queue Status */}
+      <div className="ds-panel p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          {[
+            { bg: "#dc2626", text: "Concept (Not Generated)" },
+            { bg: "#f87171", text: "Generated (Needs Approval)" },
+            { bg: "#f97316", text: "Approved / Scheduled" },
+            { bg: "#16a34a", text: "Published" },
+            { bg: "#111827", text: "Failed" },
+          ].map((item) => (
+            <span key={item.text} className="inline-flex items-center gap-1.5">
+              <span
+                className="h-3 w-3 rounded-full inline-block border border-white/20"
+                style={{ background: item.bg }}
+              />
+              <span style={{ color: "var(--muted)" }}>{item.text}</span>
+            </span>
+          ))}
+        </div>
+
+        {activeQueueCount > 0 && (
+          <span
+            className="inline-flex items-center gap-1.5 font-medium"
+            style={{ color: "var(--accent-text)" }}
+          >
+            <Loader2 size={14} className="animate-spin" />
+            Queue Worker Running ({activeQueueCount} job{activeQueueCount > 1 ? "s" : ""})
+          </span>
+        )}
       </div>
 
       {toast && (
@@ -257,27 +557,20 @@ export default function ContentCalendarPage() {
         </div>
       )}
 
-      {/* Calendar Controls & Filters */}
+      {/* Calendar Controls */}
       <div className="ds-panel p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-2">
-          <button
-            onClick={() => stepPeriod(-1)}
-            className="ds-btn !p-2"
-            aria-label="Previous period"
-          >
+          <button type="button" onClick={() => stepPeriod(-1)} className="ds-btn !p-2">
             <ChevronLeft size={16} />
           </button>
           <button
+            type="button"
             onClick={() => setCursorDate(new Date())}
             className="ds-btn !py-1.5 !px-3 text-xs"
           >
             Today
           </button>
-          <button
-            onClick={() => stepPeriod(1)}
-            className="ds-btn !p-2"
-            aria-label="Next period"
-          >
+          <button type="button" onClick={() => stepPeriod(1)} className="ds-btn !p-2">
             <ChevronRight size={16} />
           </button>
           <span className="font-medium text-base pl-2">{periodLabel}</span>
@@ -285,13 +578,12 @@ export default function ContentCalendarPage() {
 
         <div className="flex flex-wrap items-center gap-3">
           <select
-            aria-label="Filter by platform"
             className="ds-input !w-auto"
             value={platformFilter}
             onChange={(e) => setPlatformFilter(e.target.value)}
           >
-            <option value="ALL">All platforms</option>
-            {PLATFORMS.slice(0, 4).map((p) => (
+            <option value="ALL">All Allowed Platforms</option>
+            {allowedPlatforms.map((p) => (
               <option key={p} value={p}>
                 {p}
               </option>
@@ -299,17 +591,16 @@ export default function ContentCalendarPage() {
           </select>
 
           <select
-            aria-label="Filter by status"
             className="ds-input !w-auto"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
           >
-            <option value="ALL">All statuses</option>
-            <option value="DRAFT">Draft</option>
-            <option value="PENDING_APPROVAL">Pending approval</option>
-            <option value="SCHEDULED">Scheduled</option>
-            <option value="PUBLISHED">Published</option>
-            <option value="FAILED">Failed</option>
+            <option value="ALL">All Statuses</option>
+            <option value="DRAFT">Red · Concept</option>
+            <option value="PENDING_APPROVAL">Light Red · Generated</option>
+            <option value="SCHEDULED">Orange · Approved</option>
+            <option value="PUBLISHED">Green · Published</option>
+            <option value="FAILED">Black · Failed</option>
           </select>
 
           <div className="flex gap-1 ds-well p-1">
@@ -320,6 +611,7 @@ export default function ContentCalendarPage() {
             ].map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
+                type="button"
                 onClick={() => setView(id)}
                 className={`ds-btn !py-1 !px-2.5 text-xs border-0 ${view === id ? "ds-btn-primary" : ""}`}
               >
@@ -333,10 +625,7 @@ export default function ContentCalendarPage() {
       {/* Main Calendar Canvas */}
       {loading ? (
         <div className="py-12 flex justify-center">
-          <span
-            className="loading loading-spinner loading-lg"
-            aria-label="Loading calendar"
-          />
+          <Loader2 className="h-6 w-6 animate-spin" />
         </div>
       ) : view === "MONTH" ? (
         <div className="ds-panel overflow-hidden">
@@ -360,18 +649,19 @@ export default function ContentCalendarPage() {
               const inMonth = dayDate.getMonth() === cursorDate.getMonth();
               const isToday = isSameDay(dayDate, new Date());
               const dayPosts = scheduledPosts.filter((p) =>
-                isSameDay(new Date(p.scheduledAt), dayDate),
+                isSameDay(p._calendarDate, dayDate),
               );
 
               return (
                 <div
                   key={idx}
-                  className="min-h-[120px] p-2 border-b border-r flex flex-col gap-1.5 group"
+                  onClick={() => openDayModal(dayDate)}
+                  className="min-h-[126px] p-2 border-b border-r flex flex-col gap-1.5 group cursor-pointer hover:bg-white/[0.03] transition-colors"
                   style={{
                     borderColor: "var(--border)",
-                    opacity: inMonth ? 1 : 0.48,
+                    opacity: inMonth ? 1 : 0.45,
                     background: isToday
-                      ? "color-mix(in srgb, var(--accent) 6%, var(--surface))"
+                      ? "color-mix(in srgb, var(--accent) 7%, var(--surface))"
                       : "transparent",
                   }}
                 >
@@ -383,37 +673,65 @@ export default function ContentCalendarPage() {
                     >
                       {dayDate.getDate()}
                     </span>
-                    {editable && (
-                      <button
-                        onClick={() => openQuickCreate(dayDate)}
-                        className="opacity-0 group-hover:opacity-100 transition-opacity text-xs px-1.5 py-0.5 rounded hover:bg-black/5"
-                        title="Add post on this date"
-                      >
-                        +
-                      </button>
-                    )}
+                    <div className="flex items-center gap-1">
+                      {dayPosts.length > 0 && (
+                        <span
+                          className="text-[10px] font-mono px-1.5 py-0.5 rounded"
+                          style={{
+                            background: "var(--well)",
+                            color: "var(--muted)",
+                          }}
+                        >
+                          {dayPosts.length}
+                        </span>
+                      )}
+                      {editable && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startAddOnDay(dayDate);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 transition-opacity text-xs px-1.5 py-0.5 rounded hover:bg-black/20"
+                          title="Add post on this date"
+                        >
+                          +
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="space-y-1 overflow-y-auto max-h-24">
-                    {dayPosts.map((p) => (
-                      <button
-                        key={p.id}
-                        onClick={() => openReschedule(p)}
-                        className="w-full text-left px-2 py-1 rounded-md text-[11px] font-medium truncate block border"
-                        style={{
-                          borderColor: "var(--border-strong)",
-                          background: "var(--well)",
-                          color: STATUS_COLORS[p.status] || "var(--text)",
-                        }}
-                        title={`${p.title} (${p.status})`}
+                    {dayPosts.slice(0, 3).map((p) => {
+                      const st = STATUS_STYLE[p.status] || STATUS_STYLE.DRAFT;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openDayModal(dayDate);
+                          }}
+                          className="w-full text-left px-2 py-1 rounded-md text-[11px] font-medium truncate block hover:brightness-110 transition"
+                          style={{ background: st.bg, color: st.text }}
+                          title={`${p.title} (${st.label})`}
+                        >
+                          {p._calendarDate.toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}{" "}
+                          {p.title}
+                        </button>
+                      );
+                    })}
+                    {dayPosts.length > 3 && (
+                      <div
+                        className="text-[10px] font-medium pl-1"
+                        style={{ color: "var(--accent-text)" }}
                       >
-                        {new Date(p.scheduledAt).toLocaleTimeString([], {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}{" "}
-                        {p.title}
-                      </button>
-                    ))}
+                        +{dayPosts.length - 3} more — click date
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -425,13 +743,13 @@ export default function ContentCalendarPage() {
           {weekDays.map((dayDate) => {
             const isToday = isSameDay(dayDate, new Date());
             const dayPosts = scheduledPosts.filter((p) =>
-              isSameDay(new Date(p.scheduledAt), dayDate),
+              isSameDay(p._calendarDate, dayDate),
             );
-
             return (
               <div
                 key={dayDate.toISOString()}
-                className="ds-panel p-3 min-h-[280px] flex flex-col gap-2.5"
+                onClick={() => openDayModal(dayDate)}
+                className="ds-panel p-3 min-h-[280px] flex flex-col gap-2.5 cursor-pointer"
                 style={{
                   borderColor: isToday ? "var(--accent)" : "var(--border)",
                 }}
@@ -450,313 +768,161 @@ export default function ContentCalendarPage() {
                   </div>
                   {editable && (
                     <button
-                      onClick={() => openQuickCreate(dayDate)}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startAddOnDay(dayDate);
+                      }}
                       className="ds-btn !p-1.5"
-                      aria-label="Add post"
                     >
                       <Plus size={14} />
                     </button>
                   )}
                 </div>
 
-                {dayPosts.length === 0 ? (
-                  <p
-                    className="text-xs py-4 text-center"
-                    style={{ color: "var(--muted)" }}
-                  >
-                    Open slot
-                  </p>
-                ) : (
-                  dayPosts.map((p) => (
+                {dayPosts.map((p) => {
+                  const st = STATUS_STYLE[p.status] || STATUS_STYLE.DRAFT;
+                  return (
                     <button
                       key={p.id}
-                      onClick={() => openReschedule(p)}
-                      className="ds-well p-2.5 text-left space-y-1.5 hover:brightness-95 transition"
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openDayModal(dayDate);
+                      }}
+                      className="p-2.5 rounded-lg text-left space-y-1"
+                      style={{ background: st.bg, color: st.text }}
                     >
-                      <div className="flex items-center justify-between gap-1">
-                        <span
-                          className="text-[10px] font-semibold"
-                          style={{ color: STATUS_COLORS[p.status] }}
-                        >
-                          {p.status}
-                        </span>
-                        <span
-                          className="text-[10px]"
-                          style={{ color: "var(--muted)" }}
-                        >
-                          {new Date(p.scheduledAt).toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
-                        </span>
-                      </div>
+                      <div className="text-[10px] opacity-90">{st.label}</div>
                       <div className="text-xs font-medium line-clamp-2">
                         {p.title}
                       </div>
-                      <div className="flex flex-wrap gap-1">
-                        {p.platforms.map((pl) => (
-                          <span
-                            key={pl.platform}
-                            className="pill !text-[10px] !px-1.5 !py-0"
-                          >
-                            {pl.platform}
-                          </span>
-                        ))}
-                      </div>
                     </button>
-                  ))
-                )}
+                  );
+                })}
               </div>
             );
           })}
         </div>
       ) : (
-        /* LIST VIEW */
         <div className="ds-panel p-6">
           <h2 className="text-base font-medium mb-4">
-            Scheduled & Published Timeline
+            Scheduled & Planned Timeline ({scheduledPosts.length})
           </h2>
-          {scheduledPosts.length === 0 ? (
-            <p className="text-sm" style={{ color: "var(--muted)" }}>
-              No dated posts found.
-            </p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="ds-table">
-                <thead>
-                  <tr>
-                    <th>Date & Time</th>
-                    <th>Post</th>
-                    <th>Platforms</th>
-                    <th>Status</th>
-                    <th>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {[...scheduledPosts]
-                    .sort(
-                      (a, b) =>
-                        new Date(a.scheduledAt) - new Date(b.scheduledAt),
-                    )
-                    .map((p) => (
+          <div className="overflow-x-auto">
+            <table className="ds-table">
+              <thead>
+                <tr>
+                  <th>Date & Time</th>
+                  <th>Post</th>
+                  <th>Platform</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...scheduledPosts]
+                  .sort((a, b) => a._calendarDate - b._calendarDate)
+                  .map((p) => {
+                    const st = STATUS_STYLE[p.status] || STATUS_STYLE.DRAFT;
+                    return (
                       <tr key={p.id}>
                         <td
-                          className="whitespace-nowrap text-xs"
+                          className="text-xs whitespace-nowrap"
                           style={{ color: "var(--muted)" }}
                         >
-                          {new Date(p.scheduledAt).toLocaleString()}
+                          {p._calendarDate.toLocaleString()}
                         </td>
                         <td className="font-medium">{p.title}</td>
-                        <td>
-                          <div className="flex flex-wrap gap-1">
-                            {p.platforms.map((pl) => (
-                              <span key={pl.platform} className="pill">
-                                {pl.platform}
-                              </span>
-                            ))}
-                          </div>
+                        <td className="text-xs">
+                          {p.platforms?.map((pl) => pl.platform).join(", ") || "—"}
                         </td>
                         <td>
                           <span
-                            className="pill"
-                            style={{ color: STATUS_COLORS[p.status] }}
+                            className="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                            style={{ background: st.bg, color: st.text }}
                           >
-                            {p.status}
+                            {st.label}
                           </span>
                         </td>
                         <td>
                           <button
-                            onClick={() => openReschedule(p)}
+                            type="button"
+                            onClick={() => openDayModal(p._calendarDate)}
                             className="ds-btn !py-1 !px-2.5 text-xs"
                           >
-                            Reschedule
+                            Open Date
                           </button>
                         </td>
                       </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+                    );
+                  })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
-      {/* Unscheduled Drafts Tray (ready to slot into calendar) */}
-      {unscheduledDrafts.length > 0 && (
-        <section className="ds-panel p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-medium">
-              Unscheduled Drafts ({unscheduledDrafts.length})
-            </h2>
-            <span className="text-xs" style={{ color: "var(--muted)" }}>
-              Click any draft to assign a publish date
-            </span>
-          </div>
-          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {unscheduledDrafts.map((d) => (
-              <button
-                key={d.id}
-                onClick={() => openReschedule(d)}
-                className="ds-well p-3.5 text-left space-y-1.5 hover:brightness-95 transition"
-              >
-                <div className="flex items-center justify-between">
-                  <span
-                    className="pill"
-                    style={{ color: STATUS_COLORS[d.status] }}
-                  >
-                    {d.status}
-                  </span>
-                  <span
-                    className="text-xs"
-                    style={{ color: "var(--accent-text)" }}
-                  >
-                    Assign date →
-                  </span>
-                </div>
-                <div className="text-sm font-medium truncate">{d.title}</div>
-                <p
-                  className="text-xs line-clamp-1"
-                  style={{ color: "var(--muted)" }}
-                >
-                  {d.masterCaption}
-                </p>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
+      {/* Wide, Stylish Date Inspector Modal */}
+      <CalendarDayModal
+        open={Boolean(selectedDay)}
+        selectedDay={selectedDay}
+        posts={selectedDayPosts}
+        workspaceId={wid}
+        allowedPlatforms={allowedPlatforms}
+        editable={editable}
+        addingOnDay={addingOnDay}
+        setAddingOnDay={setAddingOnDay}
+        newDayPost={newDayPost}
+        setNewDayPost={setNewDayPost}
+        editingPostId={editingPostId}
+        setEditingPostId={setEditingPostId}
+        editForm={editForm}
+        setEditForm={setEditForm}
+        savingEdit={savingEdit}
+        busyPostId={busyPostId}
+        onClose={() => {
+          setSelectedDay(null);
+          setEditingPostId(null);
+          setAddingOnDay(false);
+        }}
+        onStartAdd={startAddOnDay}
+        onCreatePost={handleCreateOnDay}
+        onStartEdit={startEditPost}
+        onSaveEdit={handleSaveEdit}
+        onQueueSingle={handleQueueSingle}
+        onDeletePost={handleDeletePost}
+        onOpenReview={(post) => setReviewPost(post)}
+      />
 
-      {/* Reschedule / Schedule Modal */}
-      <Modal
-        open={Boolean(selectedPost)}
-        onClose={() => setSelectedPost(null)}
-        title="Schedule or Reschedule Post"
-      >
-        {selectedPost && (
-          <form onSubmit={handleRescheduleSubmit} className="space-y-4">
-            <div className="ds-well p-3.5 space-y-1">
-              <div className="text-sm font-semibold">{selectedPost.title}</div>
-              <p
-                className="text-xs line-clamp-3"
-                style={{ color: "var(--muted)" }}
-              >
-                {selectedPost.masterCaption}
-              </p>
-            </div>
+      {/* AI Month Plan Builder Modal */}
+      <AiCalendarBuilderModal
+        open={builderOpen}
+        onClose={() => setBuilderOpen(false)}
+        workspaceId={wid}
+        year={currentYear}
+        month={currentMonth}
+        monthLabel={currentMonthLabel}
+        allowedPlatforms={allowedPlatforms}
+        onCalendarBuilt={async () => {
+          notify(`AI calendar built for ${currentMonthLabel}! Click "Queue ${currentMonthLabel}" to generate all content.`);
+          await loadCalendar();
+        }}
+      />
 
-            <div>
-              <label className="block text-xs font-medium mb-1">
-                Publish Date & Time ({workspace?.timezone || "Local"})
-              </label>
-              <input
-                type="datetime-local"
-                required
-                className="ds-input"
-                value={rescheduleAt}
-                onChange={(e) => setRescheduleAt(e.target.value)}
-              />
-            </div>
-
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setSelectedPost(null)}
-                className="ds-btn"
-              >
-                Cancel
-              </button>
-              {approvable && (
-                <button type="submit" className="ds-btn ds-btn-primary">
-                  <CheckCircle2 size={16} /> Confirm Schedule
-                </button>
-              )}
-            </div>
-          </form>
-        )}
-      </Modal>
-
-      {/* Quick Create Modal */}
-      <Modal
-        open={quickOpen}
-        onClose={() => setQuickOpen(false)}
-        title="Quick Schedule Post"
-      >
-        <form onSubmit={handleQuickCreate} className="space-y-4">
-          <div>
-            <label className="block text-xs font-medium mb-1">Title *</label>
-            <input
-              required
-              className="ds-input"
-              placeholder="e.g. Thursday Product Spotlight"
-              value={quickForm.title}
-              onChange={(e) =>
-                setQuickForm({ ...quickForm, title: e.target.value })
-              }
-            />
-          </div>
-
-          <div className="grid sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium mb-1">Platform</label>
-              <select
-                className="ds-input"
-                value={quickForm.platform}
-                onChange={(e) =>
-                  setQuickForm({ ...quickForm, platform: e.target.value })
-                }
-              >
-                {PLATFORMS.slice(0, 4).map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">
-                Date & Time *
-              </label>
-              <input
-                type="datetime-local"
-                required
-                className="ds-input"
-                value={quickForm.scheduledAt}
-                onChange={(e) =>
-                  setQuickForm({ ...quickForm, scheduledAt: e.target.value })
-                }
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium mb-1">Caption *</label>
-            <textarea
-              rows={3}
-              required
-              className="ds-input"
-              placeholder="Write post copy..."
-              value={quickForm.masterCaption}
-              onChange={(e) =>
-                setQuickForm({ ...quickForm, masterCaption: e.target.value })
-              }
-            />
-          </div>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setQuickOpen(false)}
-              className="ds-btn"
-            >
-              Cancel
-            </button>
-            <button type="submit" className="ds-btn ds-btn-primary">
-              <Clock size={16} />{" "}
-              {approvable ? "Schedule Post" : "Submit for Approval"}
-            </button>
-          </div>
-        </form>
-      </Modal>
+      {/* Full Media Review, Remake & Multi-Channel Publish Lightbox */}
+      <PostReviewLightbox
+        open={Boolean(reviewPost)}
+        post={reviewPost}
+        workspaceId={wid}
+        connections={connections}
+        maxRemakes={quota?.remakeLimitPerPost ?? 2}
+        onClose={() => setReviewPost(null)}
+        onUpdated={async (msg) => {
+          notify(msg);
+          await loadCalendar();
+        }}
+      />
     </div>
   );
 }

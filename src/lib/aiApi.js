@@ -2,7 +2,7 @@
 // Mirrors the planned Spring Boot AIController + GeminiLlmClient contract.
 import { http, USE_MOCK, delay } from "./api";
 import { getBusinessProfile } from "./workspaceApi";
-import { createPost } from "./contentApi";
+import { createPost, transitionPostStatus } from "./contentApi";
 
 const mockHistory = [
   {
@@ -219,7 +219,8 @@ export async function generateMonthlyCalendar(
   return { items };
 }
 
-// Persists generated monthly calendar items as real DRAFT posts in contentApi
+// Persists generated calendar items and schedules them directly onto the calendar
+// Persists generated calendar items directly onto their calendar dates as DRAFT concepts
 export async function commitCalendarItemsToDrafts(wid, items) {
   const created = [];
   for (const item of items) {
@@ -230,7 +231,7 @@ export async function commitCalendarItemsToDrafts(wid, items) {
       cta: item.cta,
       scheduledAt: item.suggestedDate,
       status: "DRAFT",
-      platforms: item.platforms.map((platform) => ({
+      platforms: (item.platforms || ["FACEBOOK"]).map((platform) => ({
         platform,
         customCaption: "",
       })),
@@ -240,6 +241,7 @@ export async function commitCalendarItemsToDrafts(wid, items) {
   return created;
 }
 
+
 // GET /workspaces/{wid}/ai/history
 export async function getAiHistory(wid) {
   if (!USE_MOCK) return (await http.get(`/workspaces/${wid}/ai/history`)).data;
@@ -247,4 +249,115 @@ export async function getAiHistory(wid) {
   return mockHistory
     .filter((h) => h.workspaceId === wid)
     .map((h) => ({ ...h }));
+}
+
+// POST /workspaces/{wid}/agent/calendar-builder
+export async function buildCustomAiCalendar(
+  wid,
+  {
+    year,
+    month, // 1-12
+    postCount = 10,
+    contentFormat = "GRAPHIC_POST",
+    dateMode = "AI_RECOMMENDED", // MANUAL | EVEN_AI | ODD_AI | AI_RECOMMENDED
+    selectedDates = [],
+    platforms = ["INSTAGRAM", "LINKEDIN"],
+    goal = "",
+  },
+) {
+  if (!USE_MOCK) {
+    return (
+      await http.post(`/workspaces/${wid}/agent/calendar-builder`, {
+        year,
+        month,
+        postCount,
+        contentFormat,
+        dateMode,
+        selectedDates,
+        platforms,
+        goal,
+      })
+    ).data;
+  }
+
+  await delay(650);
+  const profile = await getBusinessProfile(wid);
+  const baseTag = slugTag(profile.industry);
+  const daysInMonth = new Date(year, month, 0).getDate();
+
+  const now = new Date();
+  const nextHour = now.getHours() + 1;
+  const earliestDate = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    nextHour >= 24 ? now.getDate() + 1 : now.getDate(),
+  );
+  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const earliestIso = `${earliestDate.getFullYear()}-${String(earliestDate.getMonth() + 1).padStart(2, "0")}-${String(earliestDate.getDate()).padStart(2, "0")}`;
+
+  // Simulated AI engagement weights by day of week (0=Sun..6=Sat)
+  const aiDayWeight = {
+    0: 0.72,
+    1: 0.75,
+    2: 0.96,
+    3: 0.91,
+    4: 0.95,
+    5: 0.88,
+    6: 0.84,
+  };
+
+  let chosenDates = [];
+  if (dateMode === "MANUAL") {
+    chosenDates = [...selectedDates]
+      .filter((iso) => iso >= earliestIso)
+      .sort()
+      .slice(0, postCount);
+  } else {
+    const candidates = [];
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${year}-${String(month).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      if (iso < earliestIso) continue;
+      if (dateMode === "EVEN_AI" && d % 2 !== 0) continue;
+      if (dateMode === "ODD_AI" && d % 2 === 0) continue;
+      const dateObj = new Date(year, month - 1, d);
+      candidates.push({ iso, score: aiDayWeight[dateObj.getDay()] });
+    }
+    chosenDates = candidates
+      .sort((a, b) => b.score - a.score)
+      .slice(0, postCount)
+      .map((c) => c.iso)
+      .sort();
+  }
+
+  const pillars = [
+    "Behind the Craft",
+    "Educational",
+    "Community Proof",
+    "Product Spotlight",
+  ];
+  const items = chosenDates.map((iso, i) => {
+    const pillar = pillars[i % pillars.length];
+    let hour = 11;
+    if (iso === todayIso && hour < nextHour) {
+      hour = nextHour;
+    }
+    const dt = new Date(`${iso}T${String(hour).padStart(2, "0")}:00:00`);
+    return {
+      tempId: `custom-cal-${i + 1}`,
+      pillar,
+      title: `${contentFormat.replace("_", " ")} #${i + 1}: ${pillar}`,
+      masterCaption: `Planned ${contentFormat.toLowerCase().replace("_", " ")} for ${profile.industry || "your brand"} focusing on ${goal || pillar}.`,
+      hashtags: `${baseTag} #${pillar.toLowerCase().replace(/\s+/g, "")} #contentplan`,
+      cta: "Save & share this post with your network.",
+      contentFormat,
+      suggestedDate: dt.toISOString(),
+      aiReason:
+        dateMode === "MANUAL"
+          ? "Manually selected date"
+          : `AI selected (${dateMode.replace("_", " ")}) for peak audience engagement`,
+      platforms: [platforms[i % platforms.length]],
+    };
+  });
+
+  return { year, month, dateMode, items };
 }

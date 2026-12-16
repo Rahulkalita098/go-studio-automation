@@ -1,132 +1,472 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
-import { useParams } from "next/navigation";
-import { Facebook, Instagram, Linkedin, Youtube, MapPin, FlaskConical } from "lucide-react";
-import { useWorkspace } from "@/context/WorkspaceContext";
-import { getSocialAccounts, startSocialConnect, disconnectSocialAccount, errorMessage } from "@/lib/api";
-import { canManageWorkspace } from "@/lib/permissions";
-import { useToast } from "@/components/ui/Toast";
-import ConfirmDialog from "@/components/ui/ConfirmDialog";
 
-// `available` is false until a real provider integration exists. We never fake a connection.
-const PROVIDERS = [
-  { key: "MOCK", label: "Mock publisher", icon: FlaskConical, available: true, note: "Development and testing only. Publishes nowhere." },
-  { key: "FACEBOOK", label: "Facebook Pages", icon: Facebook, available: false },
-  { key: "INSTAGRAM", label: "Instagram", icon: Instagram, available: false },
-  { key: "LINKEDIN", label: "LinkedIn", icon: Linkedin, available: false },
-  { key: "YOUTUBE", label: "YouTube", icon: Youtube, available: false },
-  { key: "GOOGLE_BUSINESS", label: "Google Business Profile", icon: MapPin, available: false },
+import { useEffect, useState, useCallback, useMemo } from "react";
+import { useParams, useSearchParams } from "next/navigation";
+import Link from "next/link";
+import {
+  Share2,
+  Plus,
+  Trash2,
+  CheckCircle2,
+  Loader2,
+  X,
+  KeyRound,
+  ExternalLink,
+} from "lucide-react";
+import {
+  listSocialConnections,
+  createSocialConnection,
+  deleteSocialConnection,
+  getSocialOAuthUrl,
+  getQuotaUsage,
+} from "@/lib/automationApi";
+import { errorMessage } from "@/lib/api";
+
+const ALL_PLATFORMS = [
+  { id: "FACEBOOK", label: "Facebook", placeholderId: "fb_page_101", placeholderName: "Brand Facebook Page" },
+  { id: "INSTAGRAM", label: "Instagram", placeholderId: "ig_user_202", placeholderName: "@brandhandle" },
+  { id: "WHATSAPP", label: "WhatsApp", placeholderId: "wa_phone_303", placeholderName: "Brand WhatsApp" },
+  { id: "LINKEDIN", label: "LinkedIn", placeholderId: "urn:li:organization:404", placeholderName: "Brand LinkedIn" },
+  { id: "X", label: "X (Twitter)", placeholderId: "x_user_505", placeholderName: "@brandhandle" },
+  { id: "YOUTUBE", label: "YouTube", placeholderId: "yt_ch_606", placeholderName: "Brand Shorts" },
 ];
-
-const STATUS = {
-  ACTIVE: { label: "Active", color: "var(--c-ok)" },
-  EXPIRING_SOON: { label: "Expiring soon", color: "var(--c-warn)" },
-  NEEDS_RECONNECT: { label: "Needs reconnect", color: "var(--c-err)" },
-};
-
-const fmt = (iso) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 
 export default function SocialAccountsPage() {
   const { workspaceId } = useParams();
-  const wid = Number(workspaceId);
-  const { active } = useWorkspace();
-  const toast = useToast();
-  const canManage = canManageWorkspace(active?.role);
+  const searchParams = useSearchParams();
+  const [connections, setConnections] = useState([]);
+  const [allowedPlatforms, setAllowedPlatforms] = useState([]);
+  const [planTier, setPlanTier] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [connectingPlatform, setConnectingPlatform] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [showModal, setShowModal] = useState(false);
+  const [saving, setSaving] = useState(false);
 
-  const [accounts, setAccounts] = useState(null);
-  const [error, setError] = useState(null);
-  const [connecting, setConnecting] = useState(null);
-  const [toRemove, setToRemove] = useState(null);
-  const [removing, setRemoving] = useState(false);
+  const [form, setForm] = useState({
+    platform: "FACEBOOK",
+    accountName: "",
+    externalAccountId: "",
+    accessToken: "",
+    recipientPhone: "",
+    privacyStatus: "public",
+  });
 
-  const load = useCallback(() => {
-    setError(null);
-    return getSocialAccounts(wid).then(setAccounts).catch((e) => setError(errorMessage(e)));
-  }, [wid]);
+  const visiblePlatforms = useMemo(() => {
+    if (!allowedPlatforms.length) return [];
+    return ALL_PLATFORMS.filter((p) => allowedPlatforms.includes(p.id));
+  }, [allowedPlatforms]);
 
-  useEffect(() => { setAccounts(null); load(); }, [load]);
-
-  async function connect(provider) {
-    setConnecting(provider);
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    setError("");
     try {
-      const res = await startSocialConnect(wid, provider);
-      if (res.authUrl) { window.location.href = res.authUrl; return; } // real OAuth redirect
-      await load();
-      toast("Account connected.");
-    } catch (e) { toast(errorMessage(e), "error"); }
-    finally { setConnecting(null); }
+      const [connData, quota] = await Promise.all([
+        listSocialConnections(workspaceId),
+        getQuotaUsage(workspaceId),
+      ]);
+      const allowed = quota?.allowedPlatforms || ["FACEBOOK"];
+      setAllowedPlatforms(allowed);
+      setPlanTier(quota?.planTier || "FREE");
+      setConnections(
+        (Array.isArray(connData) ? connData : connData?.items || []).filter(
+          (c) => allowed.includes(c.platform)
+        )
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [workspaceId]);
+
+  useEffect(() => {
+    if (workspaceId) loadData();
+  }, [workspaceId, loadData]);
+
+  useEffect(() => {
+    const connected = searchParams.get("connected");
+    if (connected) {
+      setNotice(`Successfully connected ${connected.toUpperCase()} via OAuth.`);
+    }
+  }, [searchParams]);
+
+  function openConnectModal(platformId) {
+    const fallback = visiblePlatforms[0]?.id || "FACEBOOK";
+    const p = visiblePlatforms.find((x) => x.id === platformId)?.id || fallback;
+    setForm({
+      platform: p,
+      accountName: "",
+      externalAccountId: "",
+      accessToken: "",
+      recipientPhone: "",
+      privacyStatus: "public",
+    });
+    setShowModal(true);
   }
 
-  async function remove() {
-    setRemoving(true);
-    try { await disconnectSocialAccount(wid, toRemove.id); setToRemove(null); await load(); toast("Account disconnected."); }
-    catch (e) { toast(errorMessage(e), "error"); }
-    finally { setRemoving(false); }
+  async function handleOAuthConnect(platformId) {
+    setConnectingPlatform(platformId);
+    setError("");
+    setNotice("");
+    try {
+      const res = await getSocialOAuthUrl(workspaceId, platformId);
+      if (res?.configured && res?.authorizeUrl) {
+        window.location.href = res.authorizeUrl;
+        return;
+      }
+      setNotice(
+        `${platformId} OAuth Client ID is not configured in application-dev.yml yet. Connect manually below.`
+      );
+      openConnectModal(platformId);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setConnectingPlatform("");
+    }
   }
 
-  if (error) return <div role="alert" className="ds-panel p-5" style={{ color: "var(--c-err)" }}>{error}</div>;
-  if (!accounts) return <span className="loading loading-spinner loading-lg" aria-label="Loading" />;
+  async function handleConnect(e) {
+    e.preventDefault();
+    setSaving(true);
+    setError("");
+    try {
+      const metadata = {};
+      if (form.platform === "WHATSAPP" && form.recipientPhone.trim()) {
+        metadata.recipientPhone = form.recipientPhone.trim();
+      }
+      if (form.platform === "YOUTUBE") {
+        metadata.privacyStatus = form.privacyStatus;
+      }
+
+      await createSocialConnection(workspaceId, {
+        platform: form.platform,
+        accountName: form.accountName.trim(),
+        externalAccountId: form.externalAccountId.trim(),
+        accessToken: form.accessToken.trim(),
+        metadata: Object.keys(metadata).length ? metadata : undefined,
+      });
+
+      setShowModal(false);
+      await loadData();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDisconnect(id) {
+    setError("");
+    try {
+      await deleteSocialConnection(workspaceId, id);
+      setConnections((prev) => prev.filter((c) => c.id !== id));
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  const activePlatformMeta =
+    visiblePlatforms.find((p) => p.id === form.platform) ||
+    visiblePlatforms[0] ||
+    ALL_PLATFORMS[0];
 
   return (
-    <div className="space-y-8 max-w-4xl">
-      <div>
-        <div className="flex items-center gap-3">
-          <h1 className="text-2xl font-medium">Social Accounts</h1>
-          <span className="pill" style={{ color: "var(--c-warn)" }}>Demo data</span>
+    <div className="mx-auto max-w-5xl space-y-6">
+      <div className="ds-panel p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div
+            className="inline-flex items-center gap-2 text-xs font-medium"
+            style={{ color: "var(--accent-text)" }}
+          >
+            <Share2 className="h-3.5 w-3.5" />
+            <span>
+              Plan: {planTier || "..."} · {visiblePlatforms.length} Allowed Channel
+              {visiblePlatforms.length === 1 ? "" : "s"}
+            </span>
+          </div>
+          <h1 className="text-2xl sm:text-3xl">Connected Channels</h1>
+          <p className="text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
+            Only channels included in your active plan are shown here.{" "}
+            <Link
+              href={`/w/${workspaceId}/plans`}
+              className="underline"
+              style={{ color: "var(--accent-text)" }}
+            >
+              Manage plans
+            </Link>
+          </p>
         </div>
-        <p className="text-sm mt-1" style={{ color: "var(--muted)" }}>
-          Connect accounts through each platform&apos;s official sign-in. Platform integrations are marked Planned until they are built and approved.
-        </p>
+
+        {visiblePlatforms.length > 0 && (
+          <button
+            type="button"
+            onClick={() => openConnectModal()}
+            className="ds-btn ds-btn-primary text-xs shrink-0"
+          >
+            <Plus className="h-4 w-4" />
+            Manual Token Connect
+          </button>
+        )}
       </div>
 
-      {!canManage && <div role="status" className="ds-well p-3 text-sm" style={{ color: "var(--c-warn)" }}>Only owners and admins can connect or disconnect accounts.</div>}
+      {notice && (
+        <div className="ds-well p-3.5 text-xs" style={{ color: "var(--c-ok)" }}>
+          {notice}
+        </div>
+      )}
 
-      <ul className="space-y-6">
-        {PROVIDERS.map((p) => {
-          const mine = accounts.filter((a) => a.provider === p.key);
-          const Icon = p.icon;
+      {error && (
+        <div className="ds-well p-3.5 text-xs" style={{ color: "var(--c-err)" }}>
+          {error}
+        </div>
+      )}
+
+      {/* Allowed platform strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        {visiblePlatforms.map((p) => {
+          const connected = connections.some((c) => c.platform === p.id);
+          const isBusy = connectingPlatform === p.id;
           return (
-            <li key={p.key} className="ds-panel p-6 space-y-4">
-              <div className="flex items-center gap-4 flex-wrap">
-                <span className="ds-well grid place-items-center w-11 h-11 shrink-0" style={{ color: "var(--accent)" }}><Icon size={20} /></span>
-                <div className="flex-1 min-w-0">
-                  <h2 className="font-medium">{p.label}</h2>
-                  {p.note && <p className="text-xs" style={{ color: "var(--muted)" }}>{p.note}</p>}
-                </div>
-                {p.available
-                  ? <button className="ds-btn" disabled={!canManage || connecting === p.key} onClick={() => connect(p.key)}>
-                      {connecting === p.key ? <span className="loading loading-spinner loading-sm" /> : "Connect account"}
-                    </button>
-                  : <span className="pill" style={{ color: "var(--muted)" }}>Planned</span>}
+            <button
+              key={p.id}
+              type="button"
+              disabled={isBusy}
+              onClick={() => handleOAuthConnect(p.id)}
+              className="ds-sm p-3.5 text-left space-y-2 hover:opacity-90 transition-opacity"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold">{p.label}</span>
+                {isBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : connected ? (
+                  <CheckCircle2
+                    className="h-3.5 w-3.5"
+                    style={{ color: "var(--c-ok)" }}
+                  />
+                ) : (
+                  <ExternalLink className="h-3 w-3 opacity-60" />
+                )}
               </div>
-
-              {mine.length > 0 && (
-                <ul className="space-y-3">
-                  {mine.map((a) => {
-                    const st = STATUS[a.status] ?? STATUS.ACTIVE;
-                    return (
-                      <li key={a.id} className="ds-well p-4 flex items-center gap-4 flex-wrap">
-                        <div className="flex-1 min-w-0">
-                          <div className="font-medium truncate">{a.displayName}</div>
-                          <div className="text-xs" style={{ color: "var(--muted)" }}>Access expires {fmt(a.tokenExpiresAt)}</div>
-                        </div>
-                        <span className="pill" style={{ color: st.color }}>{st.label}</span>
-                        {a.status !== "ACTIVE" && p.available && canManage && <button className="ds-btn" onClick={() => connect(p.key)}>Reconnect</button>}
-                        {canManage && <button className="ds-btn" style={{ color: "var(--c-err)" }} onClick={() => setToRemove(a)}>Disconnect</button>}
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </li>
+              <p
+                className="text-[11px]"
+                style={{ color: connected ? "var(--c-ok)" : "var(--muted)" }}
+              >
+                {connected ? "Connected" : "+ OAuth Connect"}
+              </p>
+            </button>
           );
         })}
-      </ul>
+      </div>
 
-      <ConfirmDialog open={!!toRemove} danger busy={removing} confirmLabel="Disconnect"
-        title={`Disconnect ${toRemove?.displayName ?? ""}?`}
-        message="Posts scheduled to this account will no longer publish. You can reconnect it later."
-        onConfirm={remove} onCancel={() => setToRemove(null)} />
+      {/* Active Connections List */}
+      <div className="ds-panel p-5">
+        <h2 className="text-lg mb-4">Active Workspace Accounts</h2>
+
+        {loading ? (
+          <div
+            className="py-10 flex items-center justify-center gap-2 text-sm"
+            style={{ color: "var(--muted)" }}
+          >
+            <Loader2 className="h-4 w-4 animate-spin" /> Loading connections...
+          </div>
+        ) : connections.length === 0 ? (
+          <div className="ds-well p-8 text-center space-y-2">
+            <p className="text-sm font-medium">No channels connected yet</p>
+            <p className="text-xs" style={{ color: "var(--muted)" }}>
+              Click an allowed platform above to connect via OAuth.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="ds-table">
+              <thead>
+                <tr>
+                  <th>Platform</th>
+                  <th>Account Name</th>
+                  <th>External ID</th>
+                  <th>Status</th>
+                  <th className="text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {connections.map((conn) => (
+                  <tr key={conn.id}>
+                    <td className="font-medium">{conn.platform}</td>
+                    <td>{conn.accountName}</td>
+                    <td
+                      className="font-mono text-xs"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      {conn.externalAccountId}
+                    </td>
+                    <td>
+                      <span className="pill" style={{ color: "var(--c-ok)" }}>
+                        {conn.status || "CONNECTED"}
+                      </span>
+                    </td>
+                    <td className="text-right">
+                      <button
+                        type="button"
+                        onClick={() => handleDisconnect(conn.id)}
+                        className="ds-btn text-xs py-1.5 px-2.5"
+                        style={{ color: "var(--c-err)" }}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Disconnect
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Manual Connect Modal */}
+      {showModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="ds-panel w-full max-w-md p-6 space-y-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl">Connect Social Channel</h2>
+              <button
+                type="button"
+                onClick={() => setShowModal(false)}
+                className="ds-btn p-1.5"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConnect} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+                  Platform
+                </label>
+                <select
+                  value={form.platform}
+                  onChange={(e) => setForm({ ...form, platform: e.target.value })}
+                  className="ds-input"
+                >
+                  {visiblePlatforms.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+                  Account Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={form.accountName}
+                  onChange={(e) => setForm({ ...form, accountName: e.target.value })}
+                  placeholder={activePlatformMeta.placeholderName}
+                  className="ds-input"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+                  External Account / Page ID
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={form.externalAccountId}
+                  onChange={(e) => setForm({ ...form, externalAccountId: e.target.value })}
+                  placeholder={activePlatformMeta.placeholderId}
+                  className="ds-input"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+                    Access Token
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForm({
+                        ...form,
+                        accessToken: `mock_${form.platform.toLowerCase()}_token`,
+                      })
+                    }
+                    className="text-[11px] underline inline-flex items-center gap-1"
+                    style={{ color: "var(--accent-text)" }}
+                  >
+                    <KeyRound className="h-3 w-3" /> Use dev mock token
+                  </button>
+                </div>
+                <input
+                  type="password"
+                  required
+                  value={form.accessToken}
+                  onChange={(e) => setForm({ ...form, accessToken: e.target.value })}
+                  placeholder="Paste OAuth access token or mock_* for local testing"
+                  className="ds-input"
+                />
+              </div>
+
+              {form.platform === "WHATSAPP" && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+                    Recipient / Broadcast Phone (with country code)
+                  </label>
+                  <input
+                    type="text"
+                    value={form.recipientPhone}
+                    onChange={(e) => setForm({ ...form, recipientPhone: e.target.value })}
+                    placeholder="919876543210"
+                    className="ds-input"
+                  />
+                </div>
+              )}
+
+              {form.platform === "YOUTUBE" && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+                    Default Privacy
+                  </label>
+                  <select
+                    value={form.privacyStatus}
+                    onChange={(e) => setForm({ ...form, privacyStatus: e.target.value })}
+                    className="ds-input"
+                  >
+                    <option value="public">Public</option>
+                    <option value="unlisted">Unlisted</option>
+                    <option value="private">Private</option>
+                  </select>
+                </div>
+              )}
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowModal(false)}
+                  className="ds-btn text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="ds-btn ds-btn-primary text-xs"
+                >
+                  {saving ? "Connecting..." : "Save Connection"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
