@@ -1,7 +1,26 @@
+"use client";
+
+import { useEffect } from "react";
 import Link from "next/link";
 import { Sparkles } from "lucide-react";
 
+const WIDGET_SCRIPT_ID = "go-studio-chatbot-widget";
+const WIDGET_SRC = "https://chatbot-project-ochre-one.vercel.app/widget.js";
+const WIDGET_ID = "-AUHGV2k9RQZ7oqXKOVaaiMS5TosszE-CPRrg3js_P8";
+
 export default function MarketingFooter() {
+  useEffect(() => {
+    if (document.getElementById(WIDGET_SCRIPT_ID)) return;
+
+    const script = document.createElement("script");
+    script.id = WIDGET_SCRIPT_ID;
+    script.src = WIDGET_SRC;
+    script.setAttribute("data-widget-id", WIDGET_ID);
+    script.async = true;
+
+    document.body.appendChild(script);
+  }, []);
+
   return (
     <footer
       className="mt-20 border-t"
