@@ -69,7 +69,7 @@ export function refreshOnce() {
 const mockUsers = [
   {
     id: 1,
-    email: "demo@smp.dev",
+    email: "info@growonlinestudio.in",
     password: "Password123!",
     fullName: "Demo User",
     platformRole: "USER",
